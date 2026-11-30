@@ -30,7 +30,9 @@ const (
 	// downstreamReadMaxPayloadSize limits client messages because the local
 	// WebSocket protocol only accepts the small text heartbeat "ping".
 	// downstreamReadMaxPayloadSize 限制下游客户端消息；本地协议只接受很小的文本心跳 "ping"。
-	downstreamReadMaxPayloadSize = 4 << 10
+	downstreamReadMaxPayloadSize   = 4 << 10
+	downstreamCompressionThreshold = 512
+	downstreamDeflateExtension     = "permessage-deflate"
 	// downstreamHandshakeTimeout bounds the local WebSocket upgrade handshake.
 	// downstreamHandshakeTimeout 限制本地 WebSocket 升级握手耗时。
 	downstreamHandshakeTimeout = 5 * time.Second
@@ -330,9 +332,20 @@ func (a *App) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 func downstreamServerOption() *gws.ServerOption {
 	return &gws.ServerOption{
-		ParallelEnabled:     false,
-		Recovery:            gws.Recovery,
-		PermessageDeflate:   gws.PermessageDeflate{Enabled: true},
+		ParallelEnabled: false,
+		Recovery:        gws.Recovery,
+		PermessageDeflate: gws.PermessageDeflate{
+			Enabled:   true,
+			Threshold: downstreamCompressionThreshold,
+			PoolSize:  1, // Each upgrader serves one connection.
+		},
+		Authorize: func(r *http.Request, session gws.SessionStorage) bool {
+			// Match the extension check used by the gws upgrader.
+			if strings.Contains(r.Header.Get("Sec-WebSocket-Extensions"), downstreamDeflateExtension) {
+				session.Store(downstreamDeflateExtension, true)
+			}
+			return true
+		},
 		ReadMaxPayloadSize:  downstreamReadMaxPayloadSize,
 		WriteMaxPayloadSize: maxClientMessageBytes,
 		HandshakeTimeout:    downstreamHandshakeTimeout,

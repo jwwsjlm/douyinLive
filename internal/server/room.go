@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jwwsjlm/douyinLive/v2"
@@ -60,6 +61,7 @@ type Room struct {
 	liveName          string
 	title             string
 	avatarThumb       string
+	eventJSONMetadata atomic.Pointer[eventJSONMetadata]
 	accountOnly       bool
 	knownValid        bool
 	statusUnknown     bool
@@ -75,6 +77,8 @@ type Room struct {
 	activeTasks       int
 	closeDone         chan struct{}
 	closeDoneOnce     sync.Once
+
+	preparedFrameBytes atomic.Int64
 }
 
 // detachedRoomWorkers contains one generation of room-owned upstream resources.

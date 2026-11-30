@@ -32,6 +32,7 @@ type RoomManager struct {
 	notifyInterval  time.Duration
 	probeMu         sync.Mutex
 	probeCalls      map[string]*roomProbeCall
+	recentProbes    map[string]roomProbeResult
 	probeSem        chan struct{}
 	probeWG         sync.WaitGroup
 	probeCtx        context.Context
@@ -51,8 +52,9 @@ type roomProbeCall struct {
 }
 
 type roomProbeResult struct {
-	status douyinLive.LiveStatus
-	err    error
+	status    douyinLive.LiveStatus
+	err       error
+	checkedAt time.Time
 }
 
 type statusProbe interface {
@@ -155,6 +157,7 @@ func NewRoomManagerWithOptions(options RoomManagerOptions) *RoomManager {
 		pollInterval:    options.PollInterval,
 		notifyInterval:  options.NotifyInterval,
 		probeCalls:      make(map[string]*roomProbeCall),
+		recentProbes:    make(map[string]roomProbeResult),
 		probeSem:        make(chan struct{}, 8),
 		probeCtx:        probeCtx,
 		probeCancel:     probeCancel,
@@ -172,6 +175,8 @@ func NewRoomManagerWithOptions(options RoomManagerOptions) *RoomManager {
 const (
 	roomProbeTimeout         = 20 * time.Second
 	probeShutdownWaitTimeout = 5 * time.Second
+	roomProbeCacheTTL        = 5 * time.Second
+	roomProbeCacheLimit      = 256
 )
 
 // SnapshotRooms returns active room snapshots without triggering upstream requests.
@@ -242,11 +247,11 @@ func roomSnapshotStatusPriority(status string) int {
 	}
 }
 
-// LookupRoom performs a one-shot HTTP status probe without creating a managed Room.
-// LookupRoom 执行一次性 HTTP 查询，不创建长期 Room 或 WebSocket。
-func (rm *RoomManager) LookupRoom(ctx context.Context, liveID string) (douyinLive.LiveStatus, error) {
+// lookupRoom returns a recent verified result or performs an HTTP status probe.
+// lookupRoom 优先返回近期已验证结果，否则执行一次性 HTTP 查询。
+func (rm *RoomManager) lookupRoom(ctx context.Context, liveID string) roomProbeResult {
 	if rm == nil {
-		return douyinLive.LiveStatus{}, errors.New("RoomManager 不能为空")
+		return roomProbeResult{err: errors.New("RoomManager 不能为空")}
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -254,18 +259,25 @@ func (rm *RoomManager) LookupRoom(ctx context.Context, liveID string) (douyinLiv
 	var err error
 	liveID, err = douyinLive.ValidateLiveID(liveID)
 	if err != nil {
-		return douyinLive.LiveStatus{}, err
+		return roomProbeResult{err: err}
 	}
 	if rm.closed.Load() {
-		return douyinLive.LiveStatus{}, errRoomManagerClosed
+		return roomProbeResult{err: errRoomManagerClosed}
 	}
 	if err := ctx.Err(); err != nil {
-		return douyinLive.LiveStatus{}, err
+		return roomProbeResult{err: err}
 	}
 	rm.probeMu.Lock()
 	if rm.closed.Load() {
 		rm.probeMu.Unlock()
-		return douyinLive.LiveStatus{}, errRoomManagerClosed
+		return roomProbeResult{err: errRoomManagerClosed}
+	}
+	if cached, ok := rm.recentProbes[liveID]; ok {
+		if time.Since(cached.checkedAt) < roomProbeCacheTTL {
+			rm.probeMu.Unlock()
+			return cached
+		}
+		delete(rm.recentProbes, liveID)
 	}
 	if existing := rm.probeCalls[liveID]; existing != nil && !existing.finished && existing.waiters > 0 {
 		existing.waiters++
@@ -286,19 +298,19 @@ func (rm *RoomManager) LookupRoom(ctx context.Context, liveID string) (douyinLiv
 	return rm.waitForRoomProbe(ctx, call)
 }
 
-func (rm *RoomManager) waitForRoomProbe(ctx context.Context, call *roomProbeCall) (douyinLive.LiveStatus, error) {
+func (rm *RoomManager) waitForRoomProbe(ctx context.Context, call *roomProbeCall) roomProbeResult {
 	select {
 	case <-call.done:
-		return call.result.status, call.result.err
+		return call.result
 	default:
 	}
 	select {
 	case <-call.done:
-		return call.result.status, call.result.err
+		return call.result
 	case <-ctx.Done():
 		select {
 		case <-call.done:
-			return call.result.status, call.result.err
+			return call.result
 		default:
 		}
 		rm.probeMu.Lock()
@@ -309,7 +321,7 @@ func (rm *RoomManager) waitForRoomProbe(ctx context.Context, call *roomProbeCall
 			}
 		}
 		rm.probeMu.Unlock()
-		return douyinLive.LiveStatus{}, ctx.Err()
+		return roomProbeResult{err: ctx.Err()}
 	}
 }
 
@@ -319,6 +331,12 @@ func (rm *RoomManager) executeRoomProbe(queryCtx context.Context, liveID string,
 		rm.probeMu.Lock()
 		if rm.probeCalls[liveID] == call {
 			delete(rm.probeCalls, liveID)
+			if !rm.closed.Load() && call.waiters > 0 && queryCtx.Err() == nil && call.result.err == nil {
+				switch call.result.status.Code {
+				case douyinLive.LiveStatusOnline, douyinLive.LiveStatusOffline, douyinLive.LiveStatusNoRoom:
+					rm.cacheRoomProbe(liveID, call.result)
+				}
+			}
 		}
 		call.finished = true
 		close(call.done)
@@ -348,9 +366,25 @@ func (rm *RoomManager) executeRoomProbe(queryCtx context.Context, liveID string,
 		}
 		defer d.Dispose()
 		call.result.status, call.result.err = d.CheckLiveStatus(queryCtx)
+		call.result.checkedAt = time.Now()
 	} else {
 		call.result.err = err
 	}
+}
+
+// cacheRoomProbe is called with probeMu held.
+func (rm *RoomManager) cacheRoomProbe(liveID string, result roomProbeResult) {
+	if len(rm.recentProbes) == roomProbeCacheLimit {
+		var oldestID string
+		var oldest time.Time
+		for id, cached := range rm.recentProbes {
+			if oldest.IsZero() || cached.checkedAt.Before(oldest) {
+				oldestID, oldest = id, cached.checkedAt
+			}
+		}
+		delete(rm.recentProbes, oldestID)
+	}
+	rm.recentProbes[liveID] = result
 }
 
 // probeContext combines manager shutdown and the per-probe timeout.
@@ -374,11 +408,12 @@ func (rm *RoomManager) Close() {
 		if rm.probeCancel != nil {
 			rm.probeCancel()
 		}
-		// Synchronize with LookupRoom's probeWG.Add, which is protected by
+		// Synchronize with lookupRoom's probeWG.Add, which is protected by
 		// probeMu, before beginning to wait for outstanding probes.
-		// 在等待探测任务前，与 LookupRoom 在 probeMu 下执行的 Add 完成同步。
+		// 在等待探测任务前，与 lookupRoom 在 probeMu 下执行的 Add 完成同步。
 		rm.probeMu.Lock()
 		pendingProbes := len(rm.probeCalls)
+		clear(rm.recentProbes)
 		rm.probeMu.Unlock()
 		if pendingProbes > 0 {
 			rm.logger.Debug("正在等待临时直播间探测退出", "pending_probes", pendingProbes)

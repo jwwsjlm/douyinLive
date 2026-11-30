@@ -37,6 +37,9 @@ const (
 	// WebcastRoomRankMessage 表示直播间排行消息类型。
 	// WebcastRoomRankMessage identifies room ranking messages.
 	WebcastRoomRankMessage = "WebcastRoomRankMessage"
+	// WebcastBattleStatusMessage 表示直播 PK 状态消息。
+	// WebcastBattleStatusMessage identifies live battle status messages.
+	WebcastBattleStatusMessage = "WebcastBattleStatusMessage"
 )
 
 // 核心运行时类型定义在 douyin.go 和 live_message.go。

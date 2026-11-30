@@ -55,7 +55,7 @@ func TestIssue71TTWIDRegistrationAndHomepageFallback(t *testing.T) {
 			dl := issue71Client(t, "")
 			dl.additionalCookies["stale"] = "old"
 			registerCalls, homepageCalls := 0, 0
-			dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+			dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 				return func(request *req.Request) (*req.Response, error) {
 					switch request.URL.Host + request.URL.Path {
 					case "ttwid.bytedance.com/ttwid/union/register/":
@@ -103,7 +103,7 @@ func TestIssue71TTWIDRegistrationCancellationStopsFallback(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	calls := 0
-	dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+	dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 		return func(request *req.Request) (*req.Response, error) {
 			calls++
 			if request.URL.Host != "ttwid.bytedance.com" {
@@ -130,7 +130,7 @@ func TestIssue71OptionalEndpointTimeoutLeavesFallbackBudget(t *testing.T) {
 			defer cancel()
 			var optionalDeadline time.Time
 			optionalCalls, fallbackCalls := 0, 0
-			dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+			dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 				return func(request *req.Request) (*req.Response, error) {
 					switch request.URL.Path {
 					case optionalPath:
@@ -175,7 +175,7 @@ func TestIssue71StatusParentCancellationStopsFallback(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	calls := 0
-	dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+	dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 		return func(request *req.Request) (*req.Response, error) {
 			calls++
 			if request.URL.Path != "/webcast/room/web/enter/" {
@@ -196,7 +196,7 @@ func TestIssue71StatusReusesAnonymousCookieAndHonorsConfiguredCookie(t *testing.
 		t.Run(cookie, func(t *testing.T) {
 			dl := issue71Client(t, cookie)
 			registerCalls, enterCalls := 0, 0
-			dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+			dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 				return func(request *req.Request) (*req.Response, error) {
 					switch request.URL.Host + request.URL.Path {
 					case "ttwid.bytedance.com/ttwid/union/register/":
@@ -252,7 +252,7 @@ func TestIssue71VerifiedAPIStatusSkipsLivePage(t *testing.T) {
 			dl.updateRoomInfo("old-room", "", "old anchor", "old title", "old avatar")
 			dl.setLiveStatus(true)
 			enterCalls := 0
-			dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+			dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 				return func(request *req.Request) (*req.Response, error) {
 					if request.URL.Path != "/webcast/room/web/enter/" {
 						return nil, fmt.Errorf("verified API response triggered page request %s", request.URL.Path)
@@ -306,7 +306,7 @@ func TestIssue71UnverifiedAPIStatusFallsBackToLivePage(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dl := issue71Client(t, "ttwid=configured")
 			enterCalls, pageCalls := 0, 0
-			dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+			dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 				return func(request *req.Request) (*req.Response, error) {
 					switch request.URL.Path {
 					case "/webcast/room/web/enter/":
@@ -348,7 +348,7 @@ func TestIssue71EmptyAPIFallbackPreservesOfflineAndUnknown(t *testing.T) {
 			dl.updateRoomInfo("old-room", "old-user", "previous anchor", "previous title", "")
 			dl.setLiveStatus(true)
 			enterCalls, pageCalls := 0, 0
-			dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+			dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 				return func(request *req.Request) (*req.Response, error) {
 					switch request.URL.Path {
 					case "/webcast/room/web/enter/":

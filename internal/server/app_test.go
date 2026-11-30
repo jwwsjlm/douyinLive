@@ -52,6 +52,9 @@ func TestDownstreamWebSocketOptionUsesSmallBoundedMessages(t *testing.T) {
 	if option.HandshakeTimeout <= 0 || !option.CheckUtf8Enabled || option.ParallelEnabled {
 		t.Fatalf("unexpected downstream option: %+v", option)
 	}
+	if !option.PermessageDeflate.Enabled || option.PermessageDeflate.PoolSize != 1 {
+		t.Fatalf("unexpected per-connection compression settings: %+v", option.PermessageDeflate)
+	}
 }
 
 func TestParseConfiguredPort(t *testing.T) {

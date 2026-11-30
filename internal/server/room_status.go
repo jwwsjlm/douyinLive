@@ -3,12 +3,24 @@ package server
 import (
 	"bytes"
 	"encoding/json"
-	"fmt"
+	"errors"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/jwwsjlm/douyinLive/v2"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
+
+const maxRetainedEventJSONCapacity = 64 << 10
+
+var eventJSONBuffers = sync.Pool{New: func() any { return new([]byte) }}
+
+type eventJSONMetadata struct {
+	liveName, title, avatarThumb string
+	fields                       []byte
+}
 
 // appendJSONStringField 向已有 JSON 对象字节流追加一个字符串字段。
 // appendJSONStringField appends one string field to an existing JSON object buffer.
@@ -23,38 +35,52 @@ func appendJSONStringField(dst []byte, key, value string) []byte {
 	dst = append(dst, '"')
 	dst = append(dst, key...)
 	dst = append(dst, '"', ':')
+	start := len(dst)
 	dst = strconv.AppendQuote(dst, value)
+	if !json.Valid(dst[start:]) {
+		// Go quoting can emit escapes such as \x01 that JSON rejects.
+		quoted, _ := json.Marshal(value)
+		dst = append(dst[:start], quoted...)
+	}
 	return dst
 }
 
-// buildEventJSON 将解析后的 protobuf JSON 补充直播间元数据。
-// buildEventJSON enriches parsed protobuf JSON with live room metadata.
-// 参数/Parameters:
-//   - jsonBytes: protobuf 转出的 JSON 字节。 JSON bytes produced from protobuf.
-//   - method: 抖音消息方法名。 Douyin message method name.
-//   - liveName: 主播昵称。 Live owner nickname.
-//   - title: 直播间标题。 Live room title.
-//   - avatarThumb: 主播头像缩略图地址。 Live owner avatar thumbnail URL.
-func (r *Room) buildEventJSON(jsonBytes []byte, method, liveName, title, avatarThumb string) ([]byte, error) {
-	jsonBytes = bytes.TrimSpace(jsonBytes)
-	if len(jsonBytes) < 2 || jsonBytes[0] != '{' || jsonBytes[len(jsonBytes)-1] != '}' || !json.Valid(jsonBytes) {
-		return nil, fmt.Errorf("无效的事件 JSON")
+// eventJSONFields returns the immutable JSON suffix for these room fields.
+func (r *Room) eventJSONFields(liveName, title, avatarThumb string) []byte {
+	if cached := r.eventJSONMetadata.Load(); cached != nil &&
+		cached.liveName == liveName && cached.title == title && cached.avatarThumb == avatarThumb {
+		return cached.fields
 	}
 
-	extra := 64 + len(method) + len(liveName) + len(title) + len(avatarThumb)
-	result := make([]byte, 0, len(jsonBytes)+extra)
-	result = append(result, '{')
-	objectBody := bytes.TrimSpace(jsonBytes[1 : len(jsonBytes)-1])
-	if len(objectBody) > 0 {
-		result = append(result, objectBody...)
+	fields := appendJSONStringField(nil, "livename", liveName)
+	fields = appendJSONStringField(fields, "title", title)
+	fields = appendJSONStringField(fields, "avatarThumb", avatarThumb)
+	if len(fields) <= maxRetainedEventJSONCapacity {
+		r.eventJSONMetadata.Store(&eventJSONMetadata{liveName: liveName, title: title, avatarThumb: avatarThumb, fields: fields})
 	}
+	return fields
+}
+
+// buildEventJSON serializes a protobuf object and adds live room metadata.
+func (r *Room) buildEventJSON(message proto.Message, method, liveName, title, avatarThumb string) ([]byte, error) {
+	scratch := eventJSONBuffers.Get().(*[]byte)
+	defer eventJSONBuffers.Put(scratch)
+	result, err := (protojson.MarshalOptions{}).MarshalAppend((*scratch)[:0], message)
+	if err != nil {
+		return nil, err
+	}
+	if len(result) < 2 || result[0] != '{' || result[len(result)-1] != '}' {
+		return nil, errors.New("无效的事件 JSON")
+	}
+	result = result[:len(result)-1]
 	result = appendJSONStringField(result, "method", method)
-	result = appendJSONStringField(result, "livename", liveName)
-	result = appendJSONStringField(result, "title", title)
-	result = appendJSONStringField(result, "avatarThumb", avatarThumb)
-
+	result = append(result, r.eventJSONFields(liveName, title, avatarThumb)...)
 	result = append(result, '}')
-	return result, nil
+	if cap(result) <= maxRetainedEventJSONCapacity {
+		*scratch = result[:0]
+	}
+	// Downstream queues can retain the message after the scratch buffer is reused.
+	return bytes.Clone(result), nil
 }
 
 func (r *Room) updateMetadataFromDouyinLive(d *douyinLive.DouyinLive) {

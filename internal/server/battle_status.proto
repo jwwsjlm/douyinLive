@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package douyinlive.server;
+
+import "new_douyin.proto";
+
+option go_package = "github.com/jwwsjlm/douyinLive/v2/internal/server";
+
+// Wire fields from opedium/douyin-live-proto's BattleStatusMessage (MIT).
+message BattleStatusMessage {
+  .new_douyin.Webcast.Im.Common common = 1;
+  string user_id_a = 2;
+  string user_id_b = 3;
+  int32 status = 4;
+  int64 total_duration = 6;
+  int64 remaining_duration = 7;
+  string start_time = 8;
+  string end_time = 9;
+}

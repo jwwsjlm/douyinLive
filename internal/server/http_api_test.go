@@ -363,18 +363,17 @@ func TestRoomManagerProbeContextHonorsCallerCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := rm.LookupRoom(ctx, "123")
-		done <- err
+		done <- rm.lookupRoom(ctx, "123").err
 	}()
 	time.Sleep(20 * time.Millisecond)
 	cancel()
 	select {
 	case err := <-done:
 		if err == nil || !strings.Contains(err.Error(), "canceled") {
-			t.Fatalf("LookupRoom error=%v, want cancellation", err)
+			t.Fatalf("lookupRoom error=%v, want cancellation", err)
 		}
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("LookupRoom did not honor caller cancellation while waiting for a probe slot")
+		t.Fatal("lookupRoom did not honor caller cancellation while waiting for a probe slot")
 	}
 	for i := 0; i < cap(rm.probeSem); i++ {
 		<-rm.probeSem
@@ -487,9 +486,17 @@ func TestHTTPAPIAnchorProfileRejectsUnverifiedProfile(t *testing.T) {
 			Code: douyinLive.LiveStatusOffline, Live: boolPtr(false), HasRoom: boolPtr(true), LiveID: "123", RoomID: "9001",
 		}}, nil
 	}
-	rec := performAPIRequest(t, app, http.MethodGet, "/api/v1/rooms/123/anchor", "")
-	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"anchor_unverified"`) {
-		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	for range 2 {
+		rec := performAPIRequest(t, app, http.MethodGet, "/api/v1/rooms/123/anchor", "")
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), `"code":"anchor_unverified"`) {
+			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Retry-After"); got != "5" {
+			t.Fatalf("Retry-After = %q, want 5", got)
+		}
+	}
+	if got := app.metrics.probeUpstreamCalls.Load(); got != 1 {
+		t.Fatalf("upstream probes = %d, want 1", got)
 	}
 }
 
@@ -580,6 +587,96 @@ func TestHTTPAPIHealthETagAndUnifiedEnvelope(t *testing.T) {
 	strongEquivalent := strings.TrimPrefix(etag, "W/")
 	if !ifNoneMatchMatches(strongEquivalent+", \"other\"", etag) || !ifNoneMatchMatches("*", etag) {
 		t.Fatal("If-None-Match standard validators were not recognized")
+	}
+}
+
+type countingAPIJSON struct{ calls int }
+
+func (v *countingAPIJSON) MarshalJSON() ([]byte, error) {
+	v.calls++
+	return []byte(`{"status":"ok"}`), nil
+}
+
+func TestHTTPAPI304SkipsResponseBodyEncoding(t *testing.T) {
+	app := testAPIApp(t, "")
+	defer app.Shutdown()
+	request := httptest.NewRequest(http.MethodGet, "/health", nil)
+	request.Header.Set("If-None-Match", "*")
+	response := httptest.NewRecorder()
+	data := &countingAPIJSON{}
+	app.writeAPIJSONCached(response, request, "test", http.StatusOK, data, time.Second)
+	if response.Code != http.StatusNotModified || response.Body.Len() != 0 || data.calls != 1 {
+		t.Fatalf("status=%d body length=%d marshal calls=%d", response.Code, response.Body.Len(), data.calls)
+	}
+}
+
+func TestHTTPAPIRecentRoomProbeSharedAcrossRoutes(t *testing.T) {
+	app := testAPIApp(t, "")
+	defer app.Shutdown()
+	rm := app.roomManager
+	rm.probeFactory = func(liveID, _ string) (statusProbe, error) {
+		if liveID == "unknown" {
+			return staticStatusProbe{status: douyinLive.LiveStatus{Code: douyinLive.LiveStatusUnknown}}, nil
+		}
+		return staticStatusProbe{status: douyinLive.LiveStatus{
+			Code: douyinLive.LiveStatusOnline, Live: boolPtr(true), HasRoom: boolPtr(true),
+			LiveID: liveID, RoomID: "9001", LiveName: "主播",
+		}}, nil
+	}
+	mux := http.NewServeMux()
+	app.registerHTTPAPI(mux)
+	request := func(method, path, body, etag string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("If-None-Match", etag)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+	const room = "/api/v1/rooms/123"
+	first := request(http.MethodGet, room+"/status", "", "")
+	if first.Code != http.StatusOK {
+		t.Fatalf("status returned %d", first.Code)
+	}
+	data := decodeEnvelope(t, first).Data.(map[string]any)
+	rm.probeMu.Lock()
+	checkedAt := rm.recentProbes["123"].checkedAt.UTC().Format(time.RFC3339Nano)
+	rm.probeMu.Unlock()
+	if got := data["checked_at"]; got != checkedAt {
+		t.Fatalf("status checked_at = %v, want actual probe time %s", got, checkedAt)
+	}
+	for _, path := range []string{room, room + "/anchor"} {
+		response := request(http.MethodGet, path, "", "")
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s returned %d", path, response.Code)
+		}
+		if got := decodeEnvelope(t, response).Data.(map[string]any)["checked_at"]; got != checkedAt {
+			t.Fatalf("%s checked_at = %v, want %v", path, got, checkedAt)
+		}
+	}
+	batch := request(http.MethodPost, "/api/v1/rooms/status:batch", `{"live_ids":["123"]}`, "")
+	if batch.Code != http.StatusOK || batch.Header().Get("Cache-Control") != "no-store" || batch.Header().Get("ETag") != "" {
+		t.Fatalf("batch response code=%d headers=%v", batch.Code, batch.Header())
+	}
+	conditional := request(http.MethodGet, room+"/status", "", first.Header().Get("ETag"))
+	if conditional.Code != http.StatusNotModified || app.metrics.probeUpstreamCalls.Load() != 1 {
+		t.Fatalf("conditional response=%d, upstream probes=%d", conditional.Code, app.metrics.probeUpstreamCalls.Load())
+	}
+
+	rm.probeMu.Lock()
+	cached := rm.recentProbes["123"]
+	cached.checkedAt = time.Now().Add(-roomProbeCacheTTL)
+	rm.recentProbes["123"] = cached
+	rm.probeMu.Unlock()
+	if response := request(http.MethodGet, room+"/status", "", ""); response.Code != http.StatusOK || app.metrics.probeUpstreamCalls.Load() != 2 {
+		t.Fatalf("expired result response=%d, upstream probes=%d", response.Code, app.metrics.probeUpstreamCalls.Load())
+	}
+	for range 2 {
+		if response := request(http.MethodGet, "/api/v1/rooms/unknown/status", "", ""); response.Code != http.StatusServiceUnavailable {
+			t.Fatalf("unknown room returned %d", response.Code)
+		}
+	}
+	if got := app.metrics.probeUpstreamCalls.Load(); got != 4 {
+		t.Fatalf("upstream probes=%d after unverified results, want 4", got)
 	}
 }
 
@@ -763,8 +860,7 @@ func TestRoomManagerProbeLeaderCancellationDoesNotCancelWaiters(t *testing.T) {
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	leaderDone := make(chan error, 1)
 	go func() {
-		_, err := rm.LookupRoom(leaderCtx, "123")
-		leaderDone <- err
+		leaderDone <- rm.lookupRoom(leaderCtx, "123").err
 	}()
 	select {
 	case <-probe.started:
@@ -774,8 +870,7 @@ func TestRoomManagerProbeLeaderCancellationDoesNotCancelWaiters(t *testing.T) {
 
 	followerDone := make(chan error, 1)
 	go func() {
-		_, err := rm.LookupRoom(context.Background(), "123")
-		followerDone <- err
+		followerDone <- rm.lookupRoom(context.Background(), "123").err
 	}()
 	cancelLeader()
 	select {
@@ -812,8 +907,7 @@ func TestRoomManagerCancelsProbeAfterLastWaiterLeaves(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := rm.LookupRoom(ctx, "123")
-		done <- err
+		done <- rm.lookupRoom(ctx, "123").err
 	}()
 	select {
 	case <-probe.started:
@@ -824,10 +918,10 @@ func TestRoomManagerCancelsProbeAfterLastWaiterLeaves(t *testing.T) {
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("LookupRoom error = %v, want context.Canceled", err)
+			t.Fatalf("lookupRoom error = %v, want context.Canceled", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("LookupRoom did not honor cancellation")
+		t.Fatal("lookupRoom did not honor cancellation")
 	}
 	select {
 	case <-probe.disposed:
@@ -841,9 +935,9 @@ func TestRoomManagerProbeFactoryNilProbeReturnsError(t *testing.T) {
 	defer rm.Close()
 	rm.probeFactory = func(string, string) (statusProbe, error) { return nil, nil }
 
-	status, err := rm.LookupRoom(context.Background(), "nil-probe")
-	if err == nil || !strings.Contains(err.Error(), "nil probe") {
-		t.Fatalf("LookupRoom() status=%+v err=%v, want nil-probe error", status, err)
+	result := rm.lookupRoom(context.Background(), "nil-probe")
+	if result.err == nil || !strings.Contains(result.err.Error(), "nil probe") {
+		t.Fatalf("lookupRoom() status=%+v err=%v, want nil-probe error", result.status, result.err)
 	}
 }
 
@@ -854,8 +948,7 @@ func TestRoomManagerCloseWaitsForProbeDisposal(t *testing.T) {
 
 	lookupDone := make(chan error, 1)
 	go func() {
-		_, err := rm.LookupRoom(context.Background(), "123")
-		lookupDone <- err
+		lookupDone <- rm.lookupRoom(context.Background(), "123").err
 	}()
 	select {
 	case <-probe.started:
@@ -872,9 +965,9 @@ func TestRoomManagerCloseWaitsForProbeDisposal(t *testing.T) {
 	select {
 	case err := <-lookupDone:
 		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("LookupRoom error = %v, want context.Canceled", err)
+			t.Fatalf("lookupRoom error = %v, want context.Canceled", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("LookupRoom did not return after manager shutdown")
+		t.Fatal("lookupRoom did not return after manager shutdown")
 	}
 }

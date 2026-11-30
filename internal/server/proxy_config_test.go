@@ -105,9 +105,9 @@ func TestRoomProxyRoutingIncludesAPIAndProbeRotation(t *testing.T) {
 			previous = dl
 		}
 		before := counts[i].Load()
-		status, err := app.roomManager.LookupRoom(context.Background(), id)
-		if err == nil || status.Code != douyinLive.LiveStatusUnknown || counts[i].Load() <= before {
-			t.Fatalf("API probe did not use proxy %d: %+v %v", i, status, err)
+		result := app.roomManager.lookupRoom(context.Background(), id)
+		if result.err == nil || result.status.Code != douyinLive.LiveStatusUnknown || counts[i].Load() <= before {
+			t.Fatalf("API probe did not use proxy %d: %+v %v", i, result.status, result.err)
 		}
 	}
 }

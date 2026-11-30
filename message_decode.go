@@ -5,12 +5,20 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/jwwsjlm/douyinlive-proto/generated/new_douyin"
 	"google.golang.org/protobuf/proto"
 )
 
 const pushInternalExtHeader = "im-internal_ext"
+
+type gzipFrameReader struct {
+	source bytes.Reader
+	gzip.Reader
+}
+
+var gzipFrameReaders = sync.Pool{New: func() any { return new(gzipFrameReader) }}
 
 func pushHeaderValue(headers []*new_douyin.Webcast_Im_PushHeader, key string) string {
 	for _, header := range headers {
@@ -99,13 +107,20 @@ func (dl *DouyinLive) decodeGzipResponse(data []byte, pushFrame *new_douyin.Webc
 		dl.bufferPool.Put(buf)
 	}()
 
-	gz, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
+	gz := gzipFrameReaders.Get().(*gzipFrameReader)
+	gz.source.Reset(data)
+	defer func() {
+		// Release the previous frame and its optional header data before pooling.
+		gz.source.Reset(nil)
+		gz.Header = gzip.Header{}
+		gzipFrameReaders.Put(gz)
+	}()
+	if err := gz.Reset(&gz.source); err != nil {
 		return err
 	}
 	defer gz.Close()
 
-	if _, err = buf.ReadFrom(io.LimitReader(gz, maxGzipPayloadSize+1)); err != nil {
+	if _, err := buf.ReadFrom(io.LimitReader(gz, maxGzipPayloadSize+1)); err != nil {
 		return err
 	}
 	if buf.Len() > maxGzipPayloadSize {

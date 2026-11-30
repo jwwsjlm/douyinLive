@@ -7,7 +7,6 @@ import (
 
 	"github.com/jwwsjlm/douyinLive/v2"
 	"github.com/jwwsjlm/douyinlive-proto/generated"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -389,13 +388,16 @@ func (r *Room) handleDouyinEventForClients(clients []*Client, event *douyinLive.
 	var err error
 	if msg == nil {
 		msg, err = generated.GetMessageInstance(eventData.Method)
-		if err != nil {
+		if err == nil {
+			defer generated.PutMessageInstance(eventData.Method, msg)
+		} else if eventData.Method == douyinLive.WebcastBattleStatusMessage {
+			msg = &BattleStatusMessage{}
+		} else {
 			if r.unknown {
 				r.logger.Debug("未知消息类型", "room_id", r.id, "method", eventData.Method, "payload_len", len(eventData.Payload))
 			}
 			return
 		}
-		defer generated.PutMessageInstance(eventData.Method, msg)
 
 		if err := proto.Unmarshal(eventData.Payload, msg); err != nil {
 			r.logger.Warn("Protobuf 反序列化失败", "room_id", r.id, "method", eventData.Method, "err", err)
@@ -403,15 +405,9 @@ func (r *Room) handleDouyinEventForClients(clients []*Client, event *douyinLive.
 		}
 	}
 
-	jsonBytes, err := protojson.Marshal(msg)
+	finalJSON, err := r.buildEventJSON(msg, eventData.Method, event.LiveName, event.Title, event.AvatarThumb)
 	if err != nil {
 		r.logger.Warn("JSON 序列化失败", "room_id", r.id, "method", eventData.Method, "err", err)
-		return
-	}
-
-	finalJSON, err := r.buildEventJSON(jsonBytes, eventData.Method, event.LiveName, event.Title, event.AvatarThumb)
-	if err != nil {
-		r.logger.Warn("事件 JSON 组装失败", "room_id", r.id, "method", eventData.Method, "err", err)
 		return
 	}
 

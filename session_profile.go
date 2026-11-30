@@ -105,13 +105,14 @@ func selectUserAgent(candidates []string, excluded string) string {
 func newHTTPClient(userAgent string, proxy proxyPolicy) *req.Client {
 	client := req.C().
 		ImpersonateChromeWithOS(req.BrowserOSWindows).
-		SetProxy(proxy.resolve).
 		SetUserAgent(userAgent).
 		SetTimeout(httpRequestTimeout)
+	transport := client.GetTransport().SetProxy(proxy.resolve)
 	if proxy.disableHTTP3 {
-		client.DisableHTTP3()
+		transport.DisableHTTP3()
 	} else {
-		client.EnableHTTP3().EnableHTTP3FallbackOnError()
+		transport.EnableHTTP3()
+		transport.EnableHTTP3FallbackOnError()
 	}
 	return client
 }

@@ -4,6 +4,8 @@ v2.2.1 在现有 WebSocket 端口上继续提供只读 HTTP API，并新增独�
 
 单房间和批量状态探测优先通过带本地 `a_bogus` 签名的 `web/enter` 接口查询，响应缺少可验证的状态或房间身份时仍回退直播页。匿名 `ttwid` 优先通过轻量注册接口获取，失败时回退首页。接口返回空响应不代表已确认未开播，也不代表房间不存在；返回字段与状态码保持一致。
 
+状态、房间详情、主播资料和批量状态共享同一房间最近 5 秒内的已确认探测结果。`checked_at` 返回探测完成时的 UTC 时间。上游探测失败或无法确认直播状态时，下次请求会重新探测。
+
 ## 认证
 
 默认不强制认证，适合本机兼容调用。配置 `api.key` 或环境变量 `APP_API_KEY` 后，所有 `/api/v1/*` 请求必须携带：
@@ -74,7 +76,11 @@ curl -H 'Authorization: Bearer YOUR_API_KEY' http://127.0.0.1:1088/api/v1/rooms
 
 URL 解析默认只允许 `douyin.com` 及其子域名。`api.allowed_domains` 只能填写 `douyin.com` 或其子域名，不能扩展到其他主域名；该字段用于收紧允许的抖音 Host 范围。仅接受 http/https、无 userinfo、无 query/fragment、无显式端口的 URL；解析接口只检查 URL 结构和域名，不会请求用户提交的 URL，避免形成 SSRF。
 
-完整房间查询会在上游可验证时返回 `anchor.user_unique_id`、`anchor.nickname` 和 `anchor.avatar_thumb`；主播资料子资源复用同一次性房间探测，不创建长期 Room 或 WebSocket。若房间状态可确认但主播资料暂时缺失，该子资源返回 `503 anchor_unverified`。HTTP API 不提供发弹幕、点赞、礼物、配置修改或远程房间控制。批量接口中的 `live_ids` 必须唯一，重复标识返回 `400 duplicate_live_id`。
+完整房间查询会在上游可验证时返回 `anchor.user_unique_id`、`anchor.nickname` 和 `anchor.avatar_thumb`。主播资料子资源复用同一次性房间探测。
+
+若房间状态已确认但主播资料暂时缺失，`/anchor` 返回 `503 anchor_unverified` 和 `Retry-After: 5`。缓存有效期内立即重试可能收到相同结果。按响应头提示等待 5 秒再试。
+
+HTTP API 不提供发弹幕、点赞、礼物、配置修改或远程房间控制。批量接口中的 `live_ids` 必须唯一，重复标识返回 `400 duplicate_live_id`。
 
 ## WebSocket 路由与认证
 

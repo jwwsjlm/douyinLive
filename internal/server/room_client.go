@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jwwsjlm/douyinLive/v2"
@@ -16,6 +17,9 @@ const clientSendQueueSize = 256
 // maxClientQueuedBytes bounds retained outbound payloads per downstream client.
 // maxClientQueuedBytes 限制每个下游客户端待发送消息占用的总字节数。
 const maxClientQueuedBytes = 16 << 20
+
+// maxRoomPreparedFrameBytes budgets shared frame buffers per room.
+const maxRoomPreparedFrameBytes = 1 << 20
 
 // maxClientMessageBytes prevents one oversized upstream message from
 // monopolizing memory for every connected downstream client.
@@ -49,8 +53,23 @@ const (
 // outboundMessage 表示写入客户端队列的一条待发送消息。
 // outboundMessage represents one pending message in a client's outbound queue.
 type outboundMessage struct {
-	opcode  gws.Opcode
-	payload []byte
+	opcode   gws.Opcode
+	payload  []byte
+	prepared *preparedBroadcast
+}
+
+type preparedBroadcast struct {
+	frame         *gws.Broadcaster
+	remaining     atomic.Int64
+	room          *Room
+	reservedBytes int64
+}
+
+func (m outboundMessage) release() {
+	if prepared := m.prepared; prepared != nil && prepared.remaining.Add(-1) == 0 {
+		_ = prepared.frame.Close()
+		prepared.room.preparedFrameBytes.Add(-prepared.reservedBytes)
+	}
 }
 
 // clientCloseDirective describes the final application message and the short
@@ -74,15 +93,17 @@ var (
 // Client 表示一个下游 WebSocket 客户端连接。
 // Client represents one downstream WebSocket client connection.
 type Client struct {
-	id          string
-	conn        *gws.Conn
-	sendQueue   chan outboundMessage
-	stopCh      chan struct{}
-	closeDone   chan struct{}
-	closeOnce   sync.Once
-	stateMu     sync.RWMutex
-	writeMu     sync.Mutex
-	queuedBytes int
+	id              string
+	conn            *gws.Conn
+	compress        bool
+	sendQueue       chan outboundMessage
+	stopCh          chan struct{}
+	closeDone       chan struct{}
+	closeOnce       sync.Once
+	stateMu         sync.RWMutex
+	writeMu         sync.Mutex
+	broadcastResult chan error // Reused under writeMu.
+	queuedBytes     int
 	// closeTransport is an optional test seam. Production clients use
 	// closeNetworkTransport when it is nil.
 	closeTransport func(*Client, clientCloseDirective)
@@ -94,13 +115,17 @@ type Client struct {
 //   - id: 客户端连接唯一 ID。 Unique client connection ID.
 //   - conn: 底层 WebSocket 连接。 Underlying WebSocket connection.
 func NewClient(id string, conn *gws.Conn) *Client {
-	return &Client{
+	client := &Client{
 		id:        id,
 		conn:      conn,
 		sendQueue: make(chan outboundMessage, clientSendQueueSize),
 		stopCh:    make(chan struct{}),
 		closeDone: make(chan struct{}),
 	}
+	if conn != nil && conn.Session() != nil {
+		_, client.compress = conn.Session().Load(downstreamDeflateExtension)
+	}
+	return client
 }
 
 // enqueue 将消息放入客户端发送队列，队列满时返回 false。
@@ -113,7 +138,12 @@ func (c *Client) enqueue(opcode gws.Opcode, payload []byte) bool {
 }
 
 func (c *Client) enqueueWithResult(opcode gws.Opcode, payload []byte) enqueueResult {
-	if len(payload) > maxClientMessageBytes {
+	return c.enqueueMessage(outboundMessage{opcode: opcode, payload: payload})
+}
+
+func (c *Client) enqueueMessage(message outboundMessage) enqueueResult {
+	size := len(message.payload)
+	if size > maxClientMessageBytes {
 		return enqueueMessageTooLarge
 	}
 	c.stateMu.Lock()
@@ -123,13 +153,13 @@ func (c *Client) enqueueWithResult(opcode gws.Opcode, payload []byte) enqueueRes
 		return enqueueClientClosed
 	default:
 	}
-	if c.queuedBytes+len(payload) > maxClientQueuedBytes {
+	if c.queuedBytes+size > maxClientQueuedBytes {
 		return enqueueQueueBytesExceeded
 	}
 
 	select {
-	case c.sendQueue <- outboundMessage{opcode: opcode, payload: payload}:
-		c.queuedBytes += len(payload)
+	case c.sendQueue <- message:
+		c.queuedBytes += size
 		return enqueueAccepted
 	default:
 		return enqueueQueueFull
@@ -161,7 +191,8 @@ func (c *Client) writeLoop(onWriteError func()) {
 			if !ok {
 				return
 			}
-			err := c.writeMessage(msg.opcode, msg.payload)
+			err := c.writeMessage(msg)
+			msg.release()
 			c.releaseQueuedBytes(len(msg.payload))
 			if err != nil {
 				c.close(normalClientClose)
@@ -189,6 +220,11 @@ func (c *Client) beginClose(directive clientCloseDirective) <-chan struct{} {
 	c.closeOnce.Do(func() {
 		c.stateMu.Lock()
 		close(c.stopCh)
+		close(c.sendQueue)
+		for message := range c.sendQueue {
+			c.queuedBytes -= len(message.payload)
+			message.release()
+		}
 		c.stateMu.Unlock()
 		if c.conn == nil && c.closeTransport == nil {
 			close(c.closeDone)
@@ -247,7 +283,7 @@ func (c *Client) writeFinalAndClose(directive clientCloseDirective) error {
 	return c.conn.WriteClose(directive.code, []byte(directive.reason))
 }
 
-func (c *Client) writeMessage(opcode gws.Opcode, payload []byte) error {
+func (c *Client) writeMessage(message outboundMessage) error {
 	if c == nil || c.conn == nil {
 		return errors.New("client connection is nil")
 	}
@@ -274,7 +310,17 @@ func (c *Client) writeMessage(opcode gws.Opcode, payload []byte) error {
 	if nc != nil {
 		defer nc.SetWriteDeadline(time.Time{})
 	}
-	return c.conn.WriteMessage(opcode, payload)
+	if message.prepared != nil {
+		if c.broadcastResult == nil {
+			c.broadcastResult = make(chan error, 1)
+		}
+		result := c.broadcastResult
+		// Wait for the write before advancing the queue or clearing the deadline.
+		if err := message.prepared.frame.Broadcast(c.conn, func(err error) { result <- err }); err == nil {
+			return <-result
+		}
+	}
+	return c.conn.WriteMessage(message.opcode, message.payload)
 }
 
 func (c *Client) writePong(payload []byte) error {
@@ -766,14 +812,29 @@ func (r *Room) Broadcast(message []byte) {
 // broadcastToClients broadcasts only to an already captured client generation.
 // broadcastToClients 仅向已经取得的客户端代次快照广播消息。
 func (r *Room) broadcastToClients(clients []*Client, message []byte) {
-	slowClientIDs := make([]string, 0)
+	if len(clients) == 0 {
+		return
+	}
+	if len(message) > maxClientMessageBytes {
+		r.logger.Warn("跳过超过下游消息大小限制的广播消息", "room_id", r.id, "payload_len", len(message), "max_payload_len", maxClientMessageBytes)
+		return
+	}
+
+	prepared := r.prepareBroadcast(clients, message)
+
+	var slowClientIDs []string
 	for _, client := range clients {
-		switch client.enqueueWithResult(gws.OpcodeText, message) {
-		case enqueueAccepted, enqueueClientClosed:
+		outbound := outboundMessage{opcode: gws.OpcodeText, payload: message}
+		if client.compress {
+			outbound.prepared = prepared
+		}
+		result := client.enqueueMessage(outbound)
+		if result == enqueueAccepted {
 			continue
-		case enqueueMessageTooLarge:
-			r.logger.Warn("跳过超过下游消息大小限制的广播消息", "room_id", r.id, "payload_len", len(message), "max_payload_len", maxClientMessageBytes)
-			return
+		}
+		outbound.release()
+		if result == enqueueClientClosed {
+			continue
 		}
 		r.logger.Warn("客户端消费过慢，关闭连接", "client_id", client.id, "room_id", r.id)
 		slowClientIDs = append(slowClientIDs, client.id)
@@ -781,6 +842,38 @@ func (r *Room) broadcastToClients(clients []*Client, message []byte) {
 	if len(slowClientIDs) > 0 {
 		r.closeSlowClients(slowClientIDs)
 	}
+}
+
+func (r *Room) prepareBroadcast(clients []*Client, payload []byte) *preparedBroadcast {
+	if len(clients) < 2 || len(payload) < downstreamCompressionThreshold {
+		return nil
+	}
+	// shortcut: reserve for gws buffer rounding and DEFLATE expansion, use measured capacity when gws exposes it.
+	reservedBytes := 4 * (int64(len(payload)) + 64)
+	if reservedBytes > maxRoomPreparedFrameBytes {
+		return nil
+	}
+	var compressedClients int64
+	for _, client := range clients {
+		if client.compress {
+			compressedClients++
+		}
+	}
+	if compressedClients < 2 {
+		return nil
+	}
+	if r.preparedFrameBytes.Add(reservedBytes) > maxRoomPreparedFrameBytes {
+		r.preparedFrameBytes.Add(-reservedBytes)
+		return nil
+	}
+	prepared := &preparedBroadcast{
+		frame:         gws.NewBroadcaster(gws.OpcodeText, payload),
+		room:          r,
+		reservedBytes: reservedBytes,
+	}
+	// Each eligible recipient releases its share on rejection, write, or close.
+	prepared.remaining.Store(compressedClients)
+	return prepared
 }
 
 // closeSlowClients removes all identified clients under one clients lock and

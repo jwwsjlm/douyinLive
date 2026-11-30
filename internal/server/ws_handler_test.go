@@ -20,6 +20,56 @@ type oversizedMessageHandler struct {
 	messages atomic.Int32
 }
 
+func TestRoomBroadcastPreservesOrderWithMixedCompression(t *testing.T) {
+	room := NewRoom("1001", nil, false, "", signProviderLocal, "", time.Second, time.Second, nil)
+	t.Cleanup(room.Close)
+	accepted := make(chan *gws.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := gws.NewUpgrader(&gws.BuiltinEventHandler{}, downstreamServerOption())
+		socket, err := upgrader.Upgrade(w, r)
+		if err != nil {
+			t.Errorf("upgrade: %v", err)
+			return
+		}
+		accepted <- socket
+		go socket.ReadLoop()
+	}))
+	t.Cleanup(server.Close)
+
+	var connections []*websocket.Conn
+	for _, compress := range []bool{true, false, true} {
+		dialer := websocket.Dialer{EnableCompression: compress, HandshakeTimeout: time.Second}
+		conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		connections = append(connections, conn)
+		client := NewClient(newClientID(), <-accepted)
+		if negotiated := response.Header.Get("Sec-WebSocket-Extensions") != ""; client.compress != negotiated || negotiated != compress {
+			t.Fatalf("compression: requested=%t negotiated=%t client=%t", compress, negotiated, client.compress)
+		}
+		addTestClient(room, client)
+		go client.writeLoop(nil)
+	}
+
+	first := []byte(strings.Repeat("直播消息", 128))
+	last := []byte(strings.Repeat("下一条消息", 128))
+	messages := [][]byte{first, []byte("small"), last}
+	for _, message := range messages {
+		room.Broadcast(message)
+	}
+	for i, conn := range connections {
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		for j, want := range messages {
+			opcode, got, err := conn.ReadMessage()
+			if err != nil || opcode != websocket.TextMessage || !bytes.Equal(got, want) {
+				t.Fatalf("client %d message %d: opcode=%d bytes=%d err=%v", i, j, opcode, len(got), err)
+			}
+		}
+	}
+}
+
 func (h *oversizedMessageHandler) OnMessage(_ *gws.Conn, message *gws.Message) {
 	h.messages.Add(1)
 	_ = message.Close()

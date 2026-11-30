@@ -55,7 +55,7 @@ func TestRoomRefreshFindsNextLiveSession(t *testing.T) {
 				dl.storeRoomEnterData(offlineEnter)
 
 				pageCalls, enterCalls, imCalls := 0, 0, 0
-				dl.client.WrapRoundTripFunc(func(_ req.RoundTripper) req.RoundTripFunc {
+				dl.client.WrapRoundTrip(func(_ req.RoundTripper) req.RoundTripFunc {
 					return func(request *req.Request) (*req.Response, error) {
 						var body []byte
 						switch request.URL.Path {

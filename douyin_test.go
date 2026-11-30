@@ -968,6 +968,67 @@ func TestDecodeGzipResponseAcceptsNormalPayload(t *testing.T) {
 	}
 }
 
+func TestDecodeGzipResponseRecoversAfterCorruptFrame(t *testing.T) {
+	dl := newTestDouyinLiveWithBufferPool()
+	var frame new_douyin.Webcast_Im_PushFrame
+	var response new_douyin.Webcast_Im_Response
+	var control new_douyin.Webcast_Im_ControlMessage
+	for _, cursor := range []string{"first", "next"} {
+		payload, err := proto.Marshal(&new_douyin.Webcast_Im_Response{Cursor: cursor})
+		if err != nil {
+			t.Fatal(err)
+		}
+		compressed := gzipTestPayload(t, payload)
+		badChecksum := bytes.Clone(compressed)
+		badChecksum[len(badChecksum)-8] ^= 1
+		if err := dl.decodeGzipResponse([]byte("invalid gzip header"), &frame, &response, &control); !errors.Is(err, gzip.ErrHeader) {
+			t.Fatalf("decode invalid header: got %v, want %v", err, gzip.ErrHeader)
+		}
+		if err := dl.decodeGzipResponse(badChecksum, &frame, &response, &control); !errors.Is(err, gzip.ErrChecksum) {
+			t.Fatalf("decode invalid checksum: got %v, want %v", err, gzip.ErrChecksum)
+		}
+		if err := dl.decodeGzipResponse(compressed, &frame, &response, &control); err != nil || response.GetCursor() != cursor {
+			t.Fatalf("decode valid frame: cursor = %q, want %q, err = %v", response.GetCursor(), cursor, err)
+		}
+	}
+}
+
+func BenchmarkDecodeGzipResponse(b *testing.B) {
+	for _, messageCount := range []int{1, 32} {
+		b.Run(fmt.Sprintf("messages=%d", messageCount), func(b *testing.B) {
+			var response new_douyin.Webcast_Im_Response
+			for i := range messageCount {
+				response.Messages = append(response.Messages, &new_douyin.Webcast_Im_Message{
+					Method:  "WebcastChatMessage",
+					Payload: fmt.Appendf(nil, "message %d %s", i, strings.Repeat("直播间测试消息", 10)),
+				})
+			}
+			payload, err := proto.Marshal(&response)
+			if err != nil {
+				b.Fatal(err)
+			}
+			compressed := gzipTestPayload(b, payload)
+			dl := newTestDouyinLiveWithBufferPool()
+			dl.setLiveStatus(true)
+			var delivered int
+			dl.SubscribeMessage(func(*LiveMessage) { delivered++ })
+			var frame new_douyin.Webcast_Im_PushFrame
+			var decoded new_douyin.Webcast_Im_Response
+			var control new_douyin.Webcast_Im_ControlMessage
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := dl.decodeGzipResponse(compressed, &frame, &decoded, &control); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if want := b.N * messageCount; delivered != want {
+				b.Fatalf("delivered %d messages, want %d", delivered, want)
+			}
+		})
+	}
+}
+
 func TestDecodeGzipResponseRejectsOversizedPayload(t *testing.T) {
 	if maxGzipPayloadSize < 32<<20 {
 		t.Fatalf("maxGzipPayloadSize = %d, want at least 32MiB", maxGzipPayloadSize)
@@ -981,8 +1042,8 @@ func TestDecodeGzipResponseRejectsOversizedPayload(t *testing.T) {
 		&new_douyin.Webcast_Im_Response{},
 		&new_douyin.Webcast_Im_ControlMessage{},
 	)
-	if err == nil {
-		t.Fatalf("decodeGzipResponse() returned nil error for oversized payload")
+	if err == nil || !strings.HasPrefix(err.Error(), "gzip payload too large:") {
+		t.Fatalf("decodeGzipResponse() = %v, want gzip size limit error", err)
 	}
 }
 
@@ -1083,7 +1144,7 @@ func newRecordingWebsocketConn(t *testing.T) (*websocket.Conn, *recordingConn, f
 	return wsConn, recorder, cleanup
 }
 
-func gzipTestPayload(t *testing.T, payload []byte) []byte {
+func gzipTestPayload(t testing.TB, payload []byte) []byte {
 	t.Helper()
 
 	var buf bytes.Buffer

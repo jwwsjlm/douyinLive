@@ -255,38 +255,42 @@ func (a *App) authorizeAPI(r *http.Request) bool {
 }
 
 func (a *App) writeAPIJSONCached(w http.ResponseWriter, r *http.Request, requestID string, status int, data interface{}, maxAge time.Duration) {
-	body, err := json.Marshal(apiEnvelope{OK: status < 400, Data: data, RequestID: requestID})
-	if err != nil {
-		a.writeAPIError(w, requestID, http.StatusInternalServerError, "internal_error", "响应编码失败", "请稍后重试")
-		return
+	cacheControl := "no-store"
+	var etag string
+	notModified := false
+	if status < 400 && maxAge > 0 {
+		stable, err := json.Marshal(apiEnvelope{OK: true, Data: data})
+		if err != nil {
+			a.writeAPIError(w, requestID, http.StatusInternalServerError, "internal_error", "响应编码失败", "请稍后重试")
+			return
+		}
+		hash := sha256.Sum256(stable)
+		// The weak validator excludes the per-request identifier.
+		etag = fmt.Sprintf("W/\"%x\"", hash[:])
+		cacheControl = fmt.Sprintf("private, max-age=%d", int(maxAge/time.Second))
+		notModified = r != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag)
+	}
+
+	var body []byte
+	if notModified {
+		status = http.StatusNotModified
+	} else {
+		var err error
+		body, err = json.Marshal(apiEnvelope{OK: status < 400, Data: data, RequestID: requestID})
+		if err != nil {
+			a.writeAPIError(w, requestID, http.StatusInternalServerError, "internal_error", "响应编码失败", "请稍后重试")
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if status >= 400 || maxAge <= 0 {
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(status)
-		_, _ = w.Write(body)
-		return
-	}
-	w.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", int(maxAge/time.Second)))
-	stable, err := json.Marshal(apiEnvelope{OK: status < 400, Data: data})
-	if err != nil {
-		a.writeAPIError(w, requestID, http.StatusInternalServerError, "internal_error", "响应编码失败", "请稍后重试")
-		return
-	}
-	hash := sha256.Sum256(stable)
-	// request_id intentionally changes for every request. Publish a weak ETag
-	// for the stable representation data instead of claiming byte identity for
-	// the complete envelope.
-	// request_id 每次请求都会变化，因此对稳定业务数据发布弱 ETag，避免错误
-	// 声称完整 envelope 的字节完全一致。
-	etag := fmt.Sprintf("W/\"%x\"", hash[:])
-	w.Header().Set("ETag", etag)
-	if r != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	w.Header().Set("Cache-Control", cacheControl)
+	if etag != "" {
+		w.Header().Set("ETag", etag)
 	}
 	w.WriteHeader(status)
-	_, _ = w.Write(body)
+	if !notModified {
+		_, _ = w.Write(body)
+	}
 }
 
 func ifNoneMatchMatches(header, etag string) bool {
@@ -347,7 +351,7 @@ func (a *App) handleCapabilities(w http.ResponseWriter, r *http.Request, request
 		"websocket_path": strings.TrimSuffix(a.websocketRoutePrefix(), "/"), "websocket_endpoint": "GET " + a.websocketRoutePrefix() + "{live_id}",
 		"websocket_auth": map[string]interface{}{"required": apiKeyConfigured, "scheme": "bearer", "header": "Authorization", "browser_native_supported": !apiKeyConfigured},
 		"endpoints":      []string{"GET /health", "GET /metrics", "GET /api/v1/health", "GET /api/v1/capabilities", "GET /api/v1/rooms", "GET /api/v1/rooms/{live_id}", "GET /api/v1/rooms/{live_id}/status", "GET /api/v1/rooms/{live_id}/anchor", "POST /api/v1/rooms/status:batch", "GET /api/v1/rooms/resolve"},
-		"message_types":  []string{douyinLive.WebcastChatMessage, douyinLive.WebcastGiftMessage, douyinLive.WebcastLikeMessage, douyinLive.WebcastMemberMessage, douyinLive.WebcastSocialMessage, douyinLive.WebcastRoomUserSeqMessage, douyinLive.WebcastFansclubMessage, douyinLive.WebcastControlMessage, douyinLive.WebcastEmojiChatMessage, douyinLive.WebcastRoomStatsMessage, douyinLive.WebcastRoomMessage, douyinLive.WebcastRoomRankMessage},
+		"message_types":  []string{douyinLive.WebcastChatMessage, douyinLive.WebcastGiftMessage, douyinLive.WebcastLikeMessage, douyinLive.WebcastMemberMessage, douyinLive.WebcastSocialMessage, douyinLive.WebcastRoomUserSeqMessage, douyinLive.WebcastFansclubMessage, douyinLive.WebcastControlMessage, douyinLive.WebcastEmojiChatMessage, douyinLive.WebcastRoomStatsMessage, douyinLive.WebcastRoomMessage, douyinLive.WebcastRoomRankMessage, douyinLive.WebcastBattleStatusMessage},
 	}, time.Minute)
 }
 
@@ -366,11 +370,13 @@ func (a *App) handleRoomProbe(w http.ResponseWriter, r *http.Request, requestID,
 	if !ok {
 		return
 	}
+	maxAge := time.Until(checkedAt.Add(roomProbeCacheTTL))
+	checkedAt = checkedAt.UTC()
 	if statusOnly {
-		a.writeAPIJSONCached(w, r, requestID, http.StatusOK, map[string]interface{}{"live_id": status.LiveID, "status": status.Code, "is_live": status.Live, "has_room": status.HasRoom, "checked_at": checkedAt}, 5*time.Second)
+		a.writeAPIJSONCached(w, r, requestID, http.StatusOK, map[string]interface{}{"live_id": status.LiveID, "status": status.Code, "is_live": status.Live, "has_room": status.HasRoom, "checked_at": checkedAt}, maxAge)
 		return
 	}
-	a.writeAPIJSONCached(w, r, requestID, http.StatusOK, liveStatusToAPI(status, "probe", checkedAt), 5*time.Second)
+	a.writeAPIJSONCached(w, r, requestID, http.StatusOK, liveStatusToAPI(status, "probe", checkedAt), maxAge)
 }
 
 func (a *App) handleAnchorProfile(w http.ResponseWriter, r *http.Request, requestID, liveID string) {
@@ -383,11 +389,12 @@ func (a *App) handleAnchorProfile(w http.ResponseWriter, r *http.Request, reques
 		a.writeAPIError(w, requestID, http.StatusServiceUnavailable, "anchor_unverified", "暂时无法确认主播资料", "稍后重试")
 		return
 	}
+	maxAge := time.Until(checkedAt.Add(roomProbeCacheTTL))
 	a.writeAPIJSONCached(w, r, requestID, http.StatusOK, apiAnchorProfile{
 		LiveID: status.LiveID, RoomID: status.RoomID, Status: string(status.Code),
 		HasRoom: status.HasRoom, AccountOnly: status.AccountOnly, Anchor: anchor,
-		Source: "probe", CheckedAt: checkedAt,
-	}, 5*time.Second)
+		Source: "probe", CheckedAt: checkedAt.UTC(),
+	}, maxAge)
 }
 
 func (a *App) lookupRoomForAPI(w http.ResponseWriter, r *http.Request, requestID, liveID string) (douyinLive.LiveStatus, time.Time, bool) {
@@ -396,7 +403,8 @@ func (a *App) lookupRoomForAPI(w http.ResponseWriter, r *http.Request, requestID
 	if a.metrics != nil {
 		a.metrics.roomProbes.Add(1)
 	}
-	status, err := a.roomManager.LookupRoom(ctx, liveID)
+	result := a.roomManager.lookupRoom(ctx, liveID)
+	status, err := result.status, result.err
 	if probeResultIsFailure(status, err) {
 		if a.metrics != nil {
 			a.metrics.roomProbeErrors.Add(1)
@@ -405,8 +413,7 @@ func (a *App) lookupRoomForAPI(w http.ResponseWriter, r *http.Request, requestID
 		a.writeAPIError(w, requestID, httpStatus, code, message, suggestion)
 		return douyinLive.LiveStatus{}, time.Time{}, false
 	}
-	checkedAt := time.Now().UTC().Truncate(5 * time.Second)
-	return status, checkedAt, true
+	return status, result.checkedAt, true
 }
 
 type batchStatusRequest struct {
@@ -489,7 +496,8 @@ func (a *App) handleBatchRoomStatus(w http.ResponseWriter, r *http.Request, requ
 			if a.metrics != nil {
 				a.metrics.roomProbes.Add(1)
 			}
-			status, err := a.roomManager.LookupRoom(ctx, liveID)
+			result := a.roomManager.lookupRoom(ctx, liveID)
+			status, err := result.status, result.err
 			item := batchStatusItem{LiveID: liveID}
 			if probeResultIsFailure(status, err) {
 				if a.metrics != nil {

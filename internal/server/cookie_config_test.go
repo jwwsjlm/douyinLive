@@ -518,6 +518,89 @@ func TestClientEnqueueRejectsMessagesAfterClose(t *testing.T) {
 	}
 }
 
+func TestBroadcastReleasesPreparedFramesWhenSlowClientCloses(t *testing.T) {
+	room := NewRoom("1001", nil, false, "", signProviderLocal, "", time.Second, time.Second, nil)
+	t.Cleanup(room.Close)
+	slow, fast := NewClient("slow", nil), NewClient("fast", nil)
+	slow.compress, fast.compress = true, true
+	addTestClient(room, slow)
+	addTestClient(room, fast)
+	for range cap(slow.sendQueue) - 1 {
+		if !slow.enqueue(gws.OpcodeText, []byte("queued")) {
+			t.Fatal("could not fill the slow client's queue")
+		}
+	}
+
+	data := make([]byte, downstreamCompressionThreshold)
+	room.Broadcast(data)
+	first := <-fast.sendQueue
+	fast.releaseQueuedBytes(len(first.payload))
+	first.release()
+	if first.prepared == nil || first.prepared.remaining.Load() != 1 {
+		t.Fatal("the queued broadcast should retain one reference")
+	}
+
+	room.Broadcast(data)
+	second := <-fast.sendQueue
+	fast.releaseQueuedBytes(len(second.payload))
+	second.release()
+	select {
+	case <-slow.closeDone:
+	case <-time.After(time.Second):
+		t.Fatal("the full queue did not close the slow client")
+	}
+	if room.clientCount() != 1 || second.prepared == nil ||
+		first.prepared.remaining.Load() != 0 || second.prepared.remaining.Load() != 0 || room.preparedFrameBytes.Load() != 0 {
+		t.Fatal("broadcast should retain the fast client and release both shared frames")
+	}
+}
+
+func TestBroadcastFallsBackWhenSharedFrameBudgetIsFull(t *testing.T) {
+	room := NewRoom("1001", nil, false, "", signProviderLocal, "", time.Second, time.Second, nil)
+	t.Cleanup(room.Close)
+	slow, fast := NewClient("slow", nil), NewClient("fast", nil)
+	slow.compress, fast.compress = true, true
+	addTestClient(room, slow)
+	addTestClient(room, fast)
+
+	deliver := func(client *Client) outboundMessage {
+		t.Helper()
+		select {
+		case message := <-client.sendQueue:
+			client.releaseQueuedBytes(len(message.payload))
+			message.release()
+			return message
+		default:
+			t.Fatalf("no message queued for %s", client.id)
+			return outboundMessage{}
+		}
+	}
+	// This size reserves more than half the room's budget for one frame.
+	data := make([]byte, maxRoomPreparedFrameBytes/8)
+	room.Broadcast(data)
+	first := deliver(fast)
+	reserved := room.preparedFrameBytes.Load()
+	if first.prepared == nil || reserved <= maxRoomPreparedFrameBytes/2 || reserved > maxRoomPreparedFrameBytes {
+		t.Fatalf("first broadcast reserved %d bytes for frame %v", reserved, first.prepared != nil)
+	}
+
+	room.Broadcast(data)
+	if got := deliver(fast); got.prepared != nil || room.preparedFrameBytes.Load() != reserved {
+		t.Fatal("second broadcast should fall back to a direct write")
+	}
+	if got := deliver(slow); got.prepared != first.prepared || room.preparedFrameBytes.Load() != 0 {
+		t.Fatal("slow client should release the shared frame's budget after delivery")
+	}
+	if got := deliver(slow); got.prepared != nil || room.clientCount() != 2 {
+		t.Fatal("fallback should keep both clients and their queued messages")
+	}
+
+	room.Broadcast(data)
+	if got := deliver(fast); got.prepared == nil {
+		t.Fatal("broadcast should share a frame again after the budget is released")
+	}
+}
+
 func TestClientEnqueueRejectsOversizedMessages(t *testing.T) {
 	client := NewClient("client-1", nil)
 	if got := client.enqueueWithResult(gws.OpcodeText, make([]byte, maxClientMessageBytes+1)); got != enqueueMessageTooLarge {

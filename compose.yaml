@@ -5,8 +5,14 @@ services:
     restart: unless-stopped
     ports:
       - "1088:1088"
+    environment:
+      - APP_API_KEY
+      - APP_CLI_AUTO_UPDATE
+      - APP_CLI_ACCOUNTS_DIR
+      - APP_CLI_CONCURRENCY
     volumes:
       - ./config.yaml:/app/config.yaml:ro
+      - douyin-cli:/var/lib/douyin-open-cli
     command: ["--config", "/app/config.yaml"]
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://127.0.0.1:1088/health >/dev/null || exit 1"]
@@ -14,3 +20,6 @@ services:
       timeout: 3s
       start_period: 10s
       retries: 3
+
+volumes:
+  douyin-cli:

@@ -153,7 +153,7 @@ APP_SIGN_PROVIDER=tikhub APP_TIKHUB_KEY=YOUR_TIKHUB_KEY ./douyinLive
 
 ### `api.key`
 
-只读 HTTP API 和 WebSocket 握手共用的可选 Bearer Token。留空时不强制认证；配置后 `/api/v1/*`、`/metrics` 和 WebSocket 握手必须携带 `Authorization: Bearer <key>`。`/health` 始终无需认证，便于容器健康检查。
+DouyinLive HTTP 和 WebSocket 共用的可选 Bearer Token。留空时允许匿名查询直播间、连接 WebSocket，以及登记、查询和退出共享 CLI 账号。配置 Key 后，`/api/v1/*`（包括二维码图片）、`/metrics` 和 WebSocket 握手必须携带 `Authorization: Bearer <key>`。`/health` 始终可用于容器健康检查。
 
 ```yaml
 api:
@@ -161,6 +161,22 @@ api:
 ```
 
 也可以使用环境变量 `APP_API_KEY`。API Key 不支持放在 URL 查询参数中。
+
+### `api.cli_auto_update`
+
+默认值为 `true`。服务会在后台检查并更新程序目录中的官方 CLI。设置为 `false` 可关闭定时任务，HTTP 显式调用 `self update --check` 和 `self update` 仍可检查和安装新版。这两个命令遵循网关的通用 Key 设置。环境变量 `APP_CLI_AUTO_UPDATE` 优先于 YAML。[更新周期和失败处理](../README.md#cli-自动更新)
+
+### `api.cli_concurrency`
+
+单实例默认同时执行 8 个 CLI 任务，范围为 1 到 64，环境变量为 `APP_CLI_CONCURRENCY`。同一账号串行执行。队列最多容纳 32 个等待任务，最多等 2 秒，超出返回 `503 cli_busy` 和 `Retry-After`。
+
+### `api.cli_accounts_dir`
+
+账号索引和每个账号的 CLI 凭据保存在此目录。优先使用环境变量 `APP_CLI_ACCOUNTS_DIR`，其次使用 YAML 的 `api.cli_accounts_dir`。两者均为空时，Docker 镜像使用 `/var/lib/douyin-open-cli/gateway`，独立程序使用服务用户配置目录下的 `DouyinLive/cli`。账号库在首次使用时打开。没有用户配置目录的服务进程也可以启动直播和健康检查接口。
+
+一个账号目录由一个运行中的网关独占。CLI 文件后端保存的令牌和私钥为明文，请使用仅服务用户可访问的目录。备份和恢复时应将 `accounts.json` 与 `slots/` 一起处理。
+
+Linux 独立程序使用 `noexec` 账号卷时，设备 SDK 的动态库放在程序目录，或服务用户的 `XDG_CACHE_HOME/DouyinLive/cli-native`。首次安装动态库需要可写且允许加载动态库的目录。随包 amd64 镜像已预装这些库。
 
 ### `api.allowed_domains`
 
@@ -303,6 +319,9 @@ ws://127.0.0.1:1088/ws/直播间ID?cookie=URL_ENCODED_COOKIE
 | `sign.provider` | `APP_SIGN_PROVIDER` |
 | `tikhub.key` | `APP_TIKHUB_KEY` |
 | `api.key` | `APP_API_KEY` |
+| `api.cli_auto_update` | `APP_CLI_AUTO_UPDATE` |
+| `api.cli_accounts_dir` | `APP_CLI_ACCOUNTS_DIR` |
+| `api.cli_concurrency` | `APP_CLI_CONCURRENCY` |
 | `api.allowed_domains` | `APP_API_ALLOWED_DOMAINS` |
 | `websocket.path` | `APP_WEBSOCKET_PATH` |
 | `websocket.allowed_origins` | `APP_WEBSOCKET_ALLOWED_ORIGINS` |

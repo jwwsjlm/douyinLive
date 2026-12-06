@@ -11,7 +11,10 @@ info:
     with websocket.path and defaults to /ws/{live_id}. Authentication is
     runtime-conditional: anonymous access is allowed when api.key is empty;
     when api.key is configured, bearerAuth is required everywhere except
-    /health. Every endpoint accepts X-Request-ID and returns X-Request-ID.
+    /health. The CLI gateway registers accounts by QR login and routes
+    each authenticated query to the selected official open_id.
+    Every endpoint accepts X-Request-ID
+    and returns X-Request-ID.
 servers:
   - url: http://127.0.0.1:1088
 security:
@@ -22,6 +25,8 @@ tags:
     description: Service health, capabilities, and operational metrics.
   - name: Rooms
     description: Read-only live-room status, metadata, batch, and URL parsing APIs.
+  - name: CLI
+    description: Queries using the bundled Douyin Open CLI.
 paths:
   /health:
     get:
@@ -102,7 +107,8 @@ paths:
     get:
       tags: [Service]
       operationId: getCapabilities
-      summary: List read-only API and WebSocket capabilities
+      summary: List room queries, CLI account management and WebSocket capabilities
+      description: CLI discovery reports the installed executable's version, public leaf commands and commands awaiting an HTTP execution mapping.
       parameters:
         - $ref: '#/components/parameters/RequestID'
         - $ref: '#/components/parameters/IfNoneMatch'
@@ -123,6 +129,235 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/cli/run:
+    post:
+      tags: [CLI]
+      operationId: runDouyinOpenCLI
+      summary: Run a supported Douyin Open CLI command
+      description: >-
+        Account queries and logout require account_id. Login returns a QR session.
+        Help, updates, version and business previews can be used before login.
+        Use data for a complete wire payload or options for CLI shortcuts.
+        CLI processes have a 30-second deadline. An update has a 3-minute overall deadline.
+      parameters:
+        - $ref: '#/components/parameters/RequestID'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [command]
+              properties:
+                account_id:
+                  type: string
+                  description: Official open_id returned by a completed QR login.
+                login_id:
+                  type: string
+                  description: Required only for auth login --complete. Taken from the original QR session.
+                topic:
+                  type: string
+                  description: Optional official help topic. Built-in topics and command or group paths found in the installed CLI are accepted.
+                command:
+                  type: string
+                  oneOf:
+                    - enum: [help, version, auth login, auth login --complete, auth login --force, auth status, auth logout, video list, video text, video parse, user favorites, self update --check, self update, -v, --version, -h, --help, auth login --begin, auth login --no-wait, auth login --begin --force, auth login --no-wait --force]
+                    - pattern: '^help [a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}( [a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}){0,7}$'
+                data:
+                  type: object
+                  additionalProperties: true
+                  description: Business commands only. An explicit list payload requires Count (1–30) and MaxTime (Unix milliseconds for video list, microseconds for user favorites). Omit data for CLI defaults. Text queries require string item_id.
+                dry_run:
+                  type: boolean
+                  default: false
+                  description: True previews a business query. False or omission runs the query. Null returns HTTP 400.
+                options:
+                  type: object
+                  additionalProperties: false
+                  description: Business shortcuts, mutually exclusive with data. Count, times and extra belong to list commands. Only video list accepts type. Only video text or video parse accepts video_id.
+                  properties:
+                    count: {$ref: '#/components/schemas/CLIIntegerOption'}
+                    min_time: {$ref: '#/components/schemas/CLIIntegerOption'}
+                    max_time: {$ref: '#/components/schemas/CLIIntegerOption'}
+                    video_id: {$ref: '#/components/schemas/CLIIntegerOption'}
+                    extra: {type: string}
+                    type: {type: string}
+            example: {command: video text, data: {item_id: '123'}, dry_run: true}
+      responses:
+        '200':
+          description: CLI business data, login result, help text, version or update status. Updates report current_version, latest_version, update_available and updated.
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/XRequestID'}
+            Cache-Control:
+              schema: {type: string, enum: [no-store]}
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Envelope'}
+        '202':
+          $ref: '#/components/responses/LoginState'
+        '403':
+          $ref: '#/components/responses/CLIWriteForbidden'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '409':
+          $ref: '#/components/responses/CLIError'
+        '404':
+          $ref: '#/components/responses/CLIError'
+        '410':
+          $ref: '#/components/responses/CLIError'
+        '413':
+          $ref: '#/components/responses/RequestTooLarge'
+        '502':
+          $ref: '#/components/responses/CLIError'
+        '503':
+          $ref: '#/components/responses/CLIError'
+        '504':
+          $ref: '#/components/responses/CLIError'
+  /api/v1/cli/logins:
+    post:
+      tags: [CLI]
+      operationId: beginCLILogin
+      summary: 发起扫码，或绑定已确认的身份
+      parameters:
+        - $ref: '#/components/parameters/RequestID'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                account_id: {type: string, description: 重新授权时预期的 open_id}
+      responses:
+        '200': {$ref: '#/components/responses/LoginState'}
+        '202': {$ref: '#/components/responses/LoginState'}
+        '403': {$ref: '#/components/responses/CLIWriteForbidden'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/CLIError'}
+        '409': {$ref: '#/components/responses/CLIError'}
+        '413': {$ref: '#/components/responses/RequestTooLarge'}
+        '502': {$ref: '#/components/responses/CLIError'}
+        '503': {$ref: '#/components/responses/CLIError'}
+        '504': {$ref: '#/components/responses/CLIError'}
+  /api/v1/cli/logins/{login_id}/qr.png:
+    get:
+      tags: [CLI]
+      operationId: getCLILoginQR
+      summary: 获取当前扫码会话的 PNG
+      parameters:
+        - $ref: '#/components/parameters/LoginID'
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200':
+          description: 当前二维码
+          headers:
+            X-Request-ID: {$ref: '#/components/headers/XRequestID'}
+            Cache-Control: {schema: {type: string, enum: [no-store]}}
+          content:
+            image/png: {schema: {type: string, format: binary}}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '410': {$ref: '#/components/responses/CLIError'}
+  /api/v1/cli/logins/{login_id}/complete:
+    post:
+      tags: [CLI]
+      operationId: completeCLILogin
+      summary: 按发码返回的轮询间隔检查一次
+      parameters:
+        - $ref: '#/components/parameters/LoginID'
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200': {$ref: '#/components/responses/LoginState'}
+        '202': {$ref: '#/components/responses/LoginState'}
+        '403': {$ref: '#/components/responses/CLIWriteForbidden'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '409': {$ref: '#/components/responses/CLIError'}
+        '410': {$ref: '#/components/responses/CLIError'}
+        '502': {$ref: '#/components/responses/CLIError'}
+        '503': {$ref: '#/components/responses/CLIError'}
+        '504': {$ref: '#/components/responses/CLIError'}
+  /api/v1/cli/accounts:
+    get:
+      tags: [CLI]
+      operationId: listCLIAccounts
+      summary: 按账号 ID 分页读取本地索引
+      parameters:
+        - $ref: '#/components/parameters/RequestID'
+        - {name: offset, in: query, schema: {type: integer, minimum: 0, default: 0}}
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+      responses:
+        '200':
+          description: 已登记的共享账号
+          content:
+            application/json:
+              schema:
+                allOf: [{$ref: '#/components/schemas/Envelope'}]
+                properties:
+                  data:
+                    type: object
+                    required: [accounts, total, offset, limit]
+                    properties:
+                      accounts:
+                        type: array
+                        items:
+                          type: object
+                          required: [account_id, status, checked_at]
+                          properties:
+                            account_id: {type: string}
+                            status: {type: string, description: CLI 凭据状态或网关状态 logout_pending、cleanup_pending、storage_unavailable}
+                            checked_at: {type: string, format: date-time, description: 最近一次成功授权或检查的持久化时间}
+                      total: {type: integer}
+                      offset: {type: integer}
+                      limit: {type: integer}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '503': {$ref: '#/components/responses/CLIError'}
+  /api/v1/cli/accounts/{account_id}/status:
+    get:
+      tags: [CLI]
+      operationId: getCLIAccountStatus
+      summary: 查询指定账号的实时 CLI 授权状态
+      parameters:
+        - $ref: '#/components/parameters/AccountID'
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200':
+          description: 含 logged_in、credential_status 及可用的 open_id 和权限元数据
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Envelope'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '404': {$ref: '#/components/responses/CLIError'}
+        '409': {$ref: '#/components/responses/CLIError'}
+        '502': {$ref: '#/components/responses/CLIError'}
+        '503': {$ref: '#/components/responses/CLIError'}
+        '504': {$ref: '#/components/responses/CLIError'}
+  /api/v1/cli/accounts/{account_id}:
+    delete:
+      tags: [CLI]
+      operationId: logoutCLIAccount
+      summary: 退出指定账号并移除其本地凭据
+      parameters:
+        - $ref: '#/components/parameters/AccountID'
+        - $ref: '#/components/parameters/RequestID'
+      responses:
+        '200':
+          description: 已退出，data.status 为 logged_out
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Envelope'}}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/CLIWriteForbidden'}
+        '404': {$ref: '#/components/responses/CLIError'}
+        '409': {$ref: '#/components/responses/CLIError'}
+        '502': {$ref: '#/components/responses/CLIError'}
+        '503': {$ref: '#/components/responses/CLIError'}
+        '504': {$ref: '#/components/responses/CLIError'}
   /api/v1/rooms:
     get:
       tags: [Rooms]
@@ -324,8 +559,19 @@ components:
       type: http
       scheme: bearer
       bearerFormat: API key
-      description: Required at runtime when api.key is configured; otherwise anonymous access is allowed.
+      description: Required on protected endpoints when api.key is configured.
   parameters:
+    LoginID:
+      name: login_id
+      in: path
+      required: true
+      schema: {type: string}
+    AccountID:
+      name: account_id
+      in: path
+      required: true
+      description: Official open_id.
+      schema: {type: string, maxLength: 256}
     LiveID:
       name: live_id
       in: path
@@ -362,6 +608,46 @@ components:
       description: Response caching policy.
       schema: {type: string}
   responses:
+    CLIWriteForbidden:
+      description: Cross-site browser request to a keyless account modification or CLI installation.
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/ErrorEnvelope'}}
+    LoginState:
+      description: 登录成功时返回 200，等待手机确认时返回 202
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/XRequestID'}
+        Cache-Control: {schema: {type: string, enum: [no-store]}}
+        Retry-After: {description: 待确认时建议等待的秒数, schema: {type: integer}}
+      content:
+        application/json:
+          schema:
+            allOf: [{$ref: '#/components/schemas/Envelope'}]
+            properties:
+              data:
+                type: object
+                required: [login_id, status, expires_at]
+                properties:
+                  login_id: {type: string}
+                  status: {type: string, enum: [pending, success]}
+                  account_id: {type: string, description: 成功时返回的 open_id}
+                  expires_at: {type: string, format: date-time}
+                  retry_after_seconds: {type: integer, minimum: 1}
+                  qr_url: {type: string, description: 当前二维码的相对地址}
+                  qr_data_url: {type: string, description: 发码时返回的 Base64 PNG data URL}
+    CLIError:
+      description: >-
+        404 for an unknown account, 409 for an authorization or identity conflict, 410 for an invalid login session,
+        502 on execution or output failure, 503 when the CLI is busy or
+        unavailable, and 504 when execution times out or is canceled.
+      headers:
+        X-Request-ID: {$ref: '#/components/headers/XRequestID'}
+        Cache-Control: {$ref: '#/components/headers/CacheControl'}
+        Retry-After:
+          description: Present on 503 responses.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/ErrorEnvelope'}
     BadRequest:
       description: Invalid request
       headers:
@@ -435,6 +721,11 @@ components:
         X-Request-ID:
           $ref: '#/components/headers/XRequestID'
   schemas:
+    CLIIntegerOption:
+      description: Signed 64-bit integer. Clients may send a decimal string to preserve integer precision.
+      oneOf:
+        - {type: integer, format: int64}
+        - {type: string, pattern: '^-?(0|[1-9][0-9]*)$'}
     APIError:
       type: object
       required: [code, message]
@@ -623,6 +914,23 @@ components:
       properties:
         api_version: {type: string}
         read_only: {type: boolean}
+        rooms_read_only: {type: boolean}
+        cli:
+          type: object
+          properties:
+            commands: {type: array, items: {type: string}, description: Canonical command names understood by the HTTP gateway.}
+            discovery:
+              type: object
+              required: [status, commands, new_commands]
+              properties:
+                status: {type: string, enum: [ready, scanning, unavailable]}
+                version: {type: string, description: Installed CLI version for a completed scan.}
+                commands: {type: array, items: {type: string}, description: Sorted public leaf commands from the installed CLI help.}
+                new_commands: {type: array, items: {type: string}, description: Discovered commands awaiting an HTTP execution mapping. Their help is available through the gateway.}
+            multi_account: {type: boolean}
+            account_id: {type: string, enum: [open_id]}
+            auth_required: {type: boolean}
+            max_concurrency: {type: integer}
         message_transport: {type: string}
         http_send_supported: {type: boolean}
         websocket_path: {type: string}

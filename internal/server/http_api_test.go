@@ -17,11 +17,12 @@ import (
 
 func testAPIApp(t *testing.T, key string) *App {
 	t.Helper()
-	app, err := NewApp(context.Background(), &Config{Port: "1088", API: APIConfig{Key: key}, Sign: SignConfig{Provider: signProviderLocal}, Monitor: MonitorConfig{PollInterval: time.Second, NotifyInterval: time.Second}}, nil)
+	app, err := NewApp(context.Background(), &Config{Port: "1088", API: APIConfig{Key: key, CLIAccountsDir: t.TempDir()}, Sign: SignConfig{Provider: signProviderLocal}, Monitor: MonitorConfig{PollInterval: time.Second, NotifyInterval: time.Second}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	app.runningPort = "1088"
+	t.Cleanup(func() { _ = app.Shutdown() })
 	return app
 }
 
@@ -54,11 +55,14 @@ func decodeEnvelope(t *testing.T, rec *httptest.ResponseRecorder) apiEnvelope {
 func TestHTTPAPICapabilities(t *testing.T) {
 	app := testAPIApp(t, "")
 	capabilities := performAPIRequest(t, app, http.MethodGet, "/api/v1/capabilities", "")
-	if capabilities.Code != http.StatusOK || !strings.Contains(capabilities.Body.String(), `"read_only":true`) {
+	if capabilities.Code != http.StatusOK || !strings.Contains(capabilities.Body.String(), `"read_only":false`) || !strings.Contains(capabilities.Body.String(), `"rooms_read_only":true`) {
 		t.Fatalf("capabilities status=%d body=%s", capabilities.Code, capabilities.Body.String())
 	}
 	if !strings.Contains(capabilities.Body.String(), `"browser_native_supported":true`) {
 		t.Fatalf("capabilities should advertise browser-native WebSocket support without API key: %s", capabilities.Body.String())
+	}
+	if !strings.Contains(capabilities.Body.String(), `"POST /api/v1/cli/run"`) {
+		t.Fatalf("capabilities should advertise the CLI without an API key: %s", capabilities.Body.String())
 	}
 }
 

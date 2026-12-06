@@ -26,9 +26,10 @@ var (
 )
 
 const (
-	apiSingleProbeTimeout     = 20 * time.Second
-	apiBatchProbeTimeout      = 30 * time.Second
-	apiRequestBodyReadTimeout = 5 * time.Second
+	apiSingleProbeTimeout                   = 20 * time.Second
+	apiBatchProbeTimeout                    = 30 * time.Second
+	apiRequestBodyReadTimeout               = 5 * time.Second
+	apiRevalidateCache        time.Duration = -1 // Keep ETags, but recheck the active CLI before using a cached response.
 )
 
 func isValidLiveID(value string) bool {
@@ -152,6 +153,13 @@ func (a *App) registerHTTPAPI(mux *http.ServeMux) {
 
 	register(http.MethodGet, "/api/v1/health", false, a.handleHealth)
 	register(http.MethodGet, "/api/v1/capabilities", false, a.handleCapabilities)
+	register(http.MethodPost, "/api/v1/cli/run", false, a.cliRoute(a.handleCLIRun))
+	register(http.MethodPost, "/api/v1/cli/logins", false, a.cliRoute(a.handleCLILogin))
+	register(http.MethodGet, "/api/v1/cli/logins/{login_id}/qr.png", false, a.cliRoute(a.handleCLILoginQR))
+	register(http.MethodPost, "/api/v1/cli/logins/{login_id}/complete", false, a.cliRoute(a.handleCLIComplete))
+	register(http.MethodGet, "/api/v1/cli/accounts", false, a.cliRoute(a.handleCLIAccounts))
+	register(http.MethodGet, "/api/v1/cli/accounts/{account_id}/status", false, a.cliRoute(a.handleCLIAccountStatus))
+	register(http.MethodDelete, "/api/v1/cli/accounts/{account_id}", false, a.cliRoute(a.handleCLILogout))
 	register(http.MethodGet, "/api/v1/rooms", false, a.handleRoomList)
 	register(http.MethodGet, "/api/v1/rooms/resolve", false, a.handleRoomResolve)
 	register(http.MethodPost, "/api/v1/rooms/status:batch", false, a.handleBatchRoomStatus)
@@ -176,7 +184,7 @@ func (a *App) registerHTTPAPI(mux *http.ServeMux) {
 	notFound := a.wrapAPIRequest(true, func(w http.ResponseWriter, r *http.Request, requestID string) {
 		allowedMethod, matchedPattern := methodsByPath[r.URL.Path], ""
 		if allowedMethod == "" {
-			for _, method := range []string{http.MethodGet, http.MethodPost} {
+			for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
 				probe := r.Clone(r.Context())
 				probe.Method = method
 				_, pattern := mux.Handler(probe)
@@ -258,7 +266,7 @@ func (a *App) writeAPIJSONCached(w http.ResponseWriter, r *http.Request, request
 	cacheControl := "no-store"
 	var etag string
 	notModified := false
-	if status < 400 && maxAge > 0 {
+	if status < 400 && (maxAge > 0 || maxAge == apiRevalidateCache) {
 		stable, err := json.Marshal(apiEnvelope{OK: true, Data: data})
 		if err != nil {
 			a.writeAPIError(w, requestID, http.StatusInternalServerError, "internal_error", "响应编码失败", "请稍后重试")
@@ -267,7 +275,11 @@ func (a *App) writeAPIJSONCached(w http.ResponseWriter, r *http.Request, request
 		hash := sha256.Sum256(stable)
 		// The weak validator excludes the per-request identifier.
 		etag = fmt.Sprintf("W/\"%x\"", hash[:])
-		cacheControl = fmt.Sprintf("private, max-age=%d", int(maxAge/time.Second))
+		if maxAge == apiRevalidateCache {
+			cacheControl = "private, no-cache"
+		} else {
+			cacheControl = fmt.Sprintf("private, max-age=%d", int(maxAge/time.Second))
+		}
 		notModified = r != nil && (r.Method == http.MethodGet || r.Method == http.MethodHead) && ifNoneMatchMatches(r.Header.Get("If-None-Match"), etag)
 	}
 
@@ -346,13 +358,19 @@ func (a *App) handleHealth(w http.ResponseWriter, r *http.Request, requestID str
 
 func (a *App) handleCapabilities(w http.ResponseWriter, r *http.Request, requestID string) {
 	apiKeyConfigured := strings.TrimSpace(a.config.API.Key) != ""
+	discovery := a.installedCLICommands(r.Context())
+	cacheTime := apiRevalidateCache
+	if discovery.Status != "ready" {
+		cacheTime = 0
+	}
 	a.writeAPIJSONCached(w, r, requestID, http.StatusOK, map[string]interface{}{
-		"api_version": "v1", "read_only": true, "message_transport": "websocket", "http_send_supported": false,
+		"api_version": "v1", "read_only": false, "rooms_read_only": true, "message_transport": "websocket", "http_send_supported": false,
+		"cli":            map[string]any{"commands": cliCommands, "discovery": discovery, "multi_account": true, "account_id": "open_id", "auth_required": apiKeyConfigured, "max_concurrency": cap(a.cli.slots)},
 		"websocket_path": strings.TrimSuffix(a.websocketRoutePrefix(), "/"), "websocket_endpoint": "GET " + a.websocketRoutePrefix() + "{live_id}",
 		"websocket_auth": map[string]interface{}{"required": apiKeyConfigured, "scheme": "bearer", "header": "Authorization", "browser_native_supported": !apiKeyConfigured},
-		"endpoints":      []string{"GET /health", "GET /metrics", "GET /api/v1/health", "GET /api/v1/capabilities", "GET /api/v1/rooms", "GET /api/v1/rooms/{live_id}", "GET /api/v1/rooms/{live_id}/status", "GET /api/v1/rooms/{live_id}/anchor", "POST /api/v1/rooms/status:batch", "GET /api/v1/rooms/resolve"},
+		"endpoints":      []string{"GET /health", "GET /metrics", "GET /api/v1/health", "GET /api/v1/capabilities", "GET /api/v1/rooms", "GET /api/v1/rooms/{live_id}", "GET /api/v1/rooms/{live_id}/status", "GET /api/v1/rooms/{live_id}/anchor", "POST /api/v1/rooms/status:batch", "GET /api/v1/rooms/resolve", "POST /api/v1/cli/run", "POST /api/v1/cli/logins", "GET /api/v1/cli/logins/{login_id}/qr.png", "POST /api/v1/cli/logins/{login_id}/complete", "GET /api/v1/cli/accounts", "GET /api/v1/cli/accounts/{account_id}/status", "DELETE /api/v1/cli/accounts/{account_id}"},
 		"message_types":  []string{douyinLive.WebcastChatMessage, douyinLive.WebcastGiftMessage, douyinLive.WebcastLikeMessage, douyinLive.WebcastMemberMessage, douyinLive.WebcastSocialMessage, douyinLive.WebcastRoomUserSeqMessage, douyinLive.WebcastFansclubMessage, douyinLive.WebcastControlMessage, douyinLive.WebcastEmojiChatMessage, douyinLive.WebcastRoomStatsMessage, douyinLive.WebcastRoomMessage, douyinLive.WebcastRoomRankMessage, douyinLive.WebcastBattleStatusMessage},
-	}, time.Minute)
+	}, cacheTime)
 }
 
 func (a *App) handleRoomList(w http.ResponseWriter, r *http.Request, requestID string) {
@@ -431,43 +449,41 @@ type batchStatusItem struct {
 	Error       *apiError `json:"error,omitempty"`
 }
 
+func (a *App) readAPIRequest(w http.ResponseWriter, r *http.Request, requestID string, dst any, suggestion string) bool {
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(apiRequestBodyReadTimeout))
+	defer controller.SetReadDeadline(time.Time{})
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(dst)
+	if err == nil {
+		var extra json.RawMessage
+		err = decoder.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			return true
+		}
+		if err == nil {
+			a.writeAPIError(w, requestID, http.StatusBadRequest, "invalid_json", "请求体只能包含一个 JSON 对象", "请移除多余内容")
+			return false
+		}
+	}
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		a.writeAPIError(w, requestID, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过 1 MiB 限制", "请减少请求内容")
+	} else {
+		a.writeAPIError(w, requestID, http.StatusBadRequest, "invalid_json", "请求体不是有效 JSON", suggestion)
+	}
+	return false
+}
+
 func (a *App) handleBatchRoomStatus(w http.ResponseWriter, r *http.Request, requestID string) {
 	if a.metrics != nil {
 		a.metrics.batchRequests.Add(1)
 	}
-	controller := http.NewResponseController(w)
-	_ = controller.SetReadDeadline(time.Now().Add(apiRequestBodyReadTimeout))
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-	decoder.DisallowUnknownFields()
 	var request batchStatusRequest
-	var maxBytesErr *http.MaxBytesError
-	if err := decoder.Decode(&request); err != nil {
-		_ = controller.SetReadDeadline(time.Time{})
-		if errors.As(err, &maxBytesErr) {
-			a.writeAPIError(w, requestID, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过 1 MiB 限制", "请减少批量请求内容")
-			return
-		}
-		a.writeAPIError(w, requestID, http.StatusBadRequest, "invalid_json", "请求体不是有效 JSON", "请提交 {\"live_ids\":[...]}")
+	if !a.readAPIRequest(w, r, requestID, &request, "请提交 {\"live_ids\":[...]}") {
 		return
 	}
-	var extra interface{}
-	if err := decoder.Decode(&extra); err == nil {
-		_ = controller.SetReadDeadline(time.Time{})
-		a.writeAPIError(w, requestID, http.StatusBadRequest, "invalid_json", "请求体只能包含一个 JSON 对象", "请移除多余内容")
-		return
-	} else if errors.As(err, &maxBytesErr) {
-		_ = controller.SetReadDeadline(time.Time{})
-		a.writeAPIError(w, requestID, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过 1 MiB 限制", "请减少批量请求内容")
-		return
-	} else if !errors.Is(err, io.EOF) {
-		_ = controller.SetReadDeadline(time.Time{})
-		a.writeAPIError(w, requestID, http.StatusBadRequest, "invalid_json", "请求体不是有效 JSON", "请提交 {\"live_ids\":[...]}")
-		return
-	}
-	// The deadline only protects request-body reads. Clear it before potentially
-	// long upstream probes so it cannot affect a reused keep-alive connection.
-	// 该 deadline 只用于保护请求体读取；开始耗时探测前立即清除，避免影响复用连接。
-	_ = controller.SetReadDeadline(time.Time{})
 	ids := make([]string, 0, len(request.LiveIDs))
 	seen := make(map[string]struct{}, len(request.LiveIDs))
 	for _, raw := range request.LiveIDs {

@@ -8,4 +8,5 @@
 *.yml text eol=lf
 *.json text eol=lf
 *.js text eol=lf
+*.sh text eol=lf
 Dockerfile text eol=lf

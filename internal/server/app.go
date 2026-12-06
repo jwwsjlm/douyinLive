@@ -55,6 +55,8 @@ type App struct {
 	runningPort  string
 	ready        chan struct{}
 	metrics      *apiMetrics
+	cli          *cliGateway
+	cancel       context.CancelFunc
 	shutdownOnce sync.Once
 	shutdownErr  error
 }
@@ -121,6 +123,12 @@ func newApp(ctx context.Context, config *Config, logger *appLogger, buildInfo Bu
 	if config.Cookie.useStoredSet || config.Cookie.UseStored {
 		useStoredCookie = boolPtr(config.Cookie.UseStored)
 	}
+	metrics := newAPIMetrics()
+	gateway, err := newCLIGateway(config.API, metrics)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	roomManager := NewRoomManagerWithOptions(RoomManagerOptions{
 		Logger: logger, Unknown: config.Unknown, Cookie: config.Cookie.Douyin,
 		RoomCookies: config.Cookie.Rooms, SignProvider: config.Sign.Provider,
@@ -129,10 +137,11 @@ func newApp(ctx context.Context, config *Config, logger *appLogger, buildInfo Bu
 		ProxyURL: config.Proxy.URL, RoomProxies: config.Proxy.Rooms,
 		ProtocolMode: config.Protocol.Mode,
 	})
-	metrics := newAPIMetrics()
 	roomManager.metrics = metrics
 	return &App{
 		ctx:         ctx,
+		cancel:      cancel,
+		cli:         gateway,
 		logger:      logger,
 		config:      config,
 		buildInfo:   buildInfo,
@@ -174,6 +183,19 @@ func (a *App) Run() error {
 		}()
 	}
 
+	a.startCLIDiscovery()
+	if a.config.API.CLIAutoUpdate {
+		updateCtx, cancel := context.WithCancel(a.ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.watchCLIUpdates(updateCtx)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+	}
 	close(a.ready)
 	a.logger.Info("WebSocket 服务监听中", "port", a.runningPort)
 	return a.httpServer.Serve(listener)
@@ -259,6 +281,9 @@ func (a *App) Shutdown() error {
 		return nil
 	}
 	a.shutdownOnce.Do(func() {
+		if a.cancel != nil {
+			a.cancel()
+		}
 		a.logger.Info("正在关闭 RoomManager")
 		if a.roomManager != nil {
 			a.roomManager.Close()
@@ -270,6 +295,12 @@ func (a *App) Shutdown() error {
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			a.shutdownErr = a.httpServer.Shutdown(shutdownCtx)
+			if a.shutdownErr != nil {
+				_ = a.httpServer.Close()
+			}
+		}
+		if a.cli != nil {
+			a.cli.close()
 		}
 	})
 	return a.shutdownErr

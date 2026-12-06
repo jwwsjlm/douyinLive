@@ -86,6 +86,9 @@ type TikHubConfig struct {
 type APIConfig struct {
 	Key            string   `yaml:"key"`
 	AllowedDomains []string `yaml:"allowed_domains"`
+	CLIAutoUpdate  bool     `yaml:"cli_auto_update"`
+	CLIAccountsDir string   `yaml:"cli_accounts_dir"`
+	CLIConcurrency int      `yaml:"cli_concurrency"`
 }
 
 type WebSocketConfig struct {
@@ -141,6 +144,8 @@ func defaultConfigFileSchemaWithProvider(defaultSignProvider string) configFileS
 		Sign: SignConfig{Provider: defaultSignProvider},
 		API: APIConfig{
 			AllowedDomains: []string{"douyin.com"},
+			CLIAutoUpdate:  true,
+			CLIConcurrency: defaultCLIConcurrency,
 		},
 		WebSocket: WebSocketConfig{Path: "/ws"},
 		Monitor: configFileMonitorSchema{
@@ -452,6 +457,17 @@ func newConfig(defaultSignProvider string) (*Config, error) {
 	schema.Sign.Provider = envString("APP_SIGN_PROVIDER", schema.Sign.Provider)
 	schema.TikHub.Key = envString("APP_TIKHUB_KEY", schema.TikHub.Key)
 	schema.API.Key = envString("APP_API_KEY", schema.API.Key)
+	schema.API.CLIAutoUpdate = envBool("APP_CLI_AUTO_UPDATE", schema.API.CLIAutoUpdate)
+	schema.API.CLIAccountsDir = envString("APP_CLI_ACCOUNTS_DIR", schema.API.CLIAccountsDir)
+	if raw := os.Getenv("APP_CLI_CONCURRENCY"); raw != "" {
+		schema.API.CLIConcurrency, err = strconv.Atoi(raw)
+		if err != nil {
+			return nil, errors.New("APP_CLI_CONCURRENCY 必须是整数")
+		}
+	}
+	if err := validateCLIConcurrency(schema.API.CLIConcurrency); err != nil {
+		return nil, err
+	}
 	schema.WebSocket.Path = envString("APP_WEBSOCKET_PATH", schema.WebSocket.Path)
 	schema.Cookie.Douyin = envString("APP_COOKIE_DOUYIN", schema.Cookie.Douyin)
 	schema.Proxy.URL = envString("APP_PROXY_URL", schema.Proxy.URL)
@@ -568,6 +584,8 @@ func newConfig(defaultSignProvider string) (*Config, error) {
 		normalizedRoomCookies[roomID] = cookie
 	}
 
+	schema.API.Key = strings.TrimSpace(schema.API.Key)
+	schema.API.AllowedDomains = allowedDomains
 	return &Config{
 		Proxy:    proxyConfig,
 		Protocol: ProtocolConfig{Mode: protocolMode},
@@ -583,7 +601,7 @@ func newConfig(defaultSignProvider string) (*Config, error) {
 		Log:     LogConfig{Level: logLevel},
 		Sign:    SignConfig{Provider: signProvider},
 		TikHub:  TikHubConfig{Key: tikHubKey},
-		API:     APIConfig{Key: strings.TrimSpace(schema.API.Key), AllowedDomains: allowedDomains},
+		API:     schema.API,
 		WebSocket: WebSocketConfig{
 			Path:           websocketPath,
 			AllowedOrigins: allowedOrigins,

@@ -138,6 +138,26 @@ services:
 
 Docker Compose 会自动合并这个本地 override，启动命令仍然是 `docker compose up -d`。基础配置文件挂载会保留但不再被程序读取。
 
+## 抖音开放 CLI
+
+本版镜像在 `/app/douyin-open-cli` 提供对应 CPU 架构的官方程序。下面的命令将匿名接口映射到本机。需要鉴权时，可在宿主环境设置 `APP_API_KEY` 并给 `docker run` 加上 `-e APP_API_KEY`。
+
+```bash
+docker build -t douyinlive:open-cli-local .
+docker run -d --name douyinlive-cli -p 127.0.0.1:1088:1088 \
+  -v douyin-cli:/var/lib/douyin-open-cli douyinlive:open-cli-local
+curl -sS http://127.0.0.1:1088/api/v1/cli/logins \
+  -H 'Content-Type: application/json' -d '{}'
+```
+
+通过 HTTP 返回的二维码逐个登记账号。Compose 将账号索引和私有凭据目录保存在挂到 `/var/lib/douyin-open-cli` 的命名卷中，重建容器时复用该卷即可恢复账号。一个卷供一个网关实例使用。随包 CLI 1.0.12 的 Linux 设备 SDK 在 amd64 上支持扫码和续期。[HTTP 扫码流程](http-api.md#扫码与账号管理)
+
+CLI 更新写入当前容器的 `/app/douyin-open-cli`，授权存放在独立的数据卷。重建容器后从镜像内置版本启动。`APP_CLI_AUTO_UPDATE=false` 可关闭后台检查，手动安装仍需要程序目录可写。[CLI 自动更新](../README.md#cli-自动更新)
+
+镜像首次启动时用 `dbus-uuidgen` 初始化容器的 `machine-id`，供官方 Linux 设备 SDK 注册设备。默认情况下，此文件和账号库共用 `/var/lib/douyin-open-cli` 数据卷。若通过 YAML 的 `api.cli_accounts_dir` 或环境变量 `APP_CLI_ACCOUNTS_DIR` 改用其他目录，也请挂载并持久化新目录。重建容器时复用原有设备卷和账号卷。
+
+账号卷支持 `noexec` 挂载。Linux amd64 镜像在构建时离线提取官方设备 SDK 的动态库，扫码从程序目录加载。每个账号的设备缓存和凭据保存在自己的目录中。程序目录只读时直接使用随包 CLI。只读根文件系统部署需要为设备和账号数据提供可写挂载。
+
 ## 6. 常用查看命令
 
 ```bash

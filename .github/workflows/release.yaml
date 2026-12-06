@@ -88,6 +88,20 @@ jobs:
           staticcheck ./...
           govulncheck ./...
 
+      - name: Package the release candidate
+        uses: goreleaser/goreleaser-action@v7.3.0
+        with:
+          distribution: goreleaser
+          version: '~> v2'
+          args: release --snapshot --clean
+
+      - name: Test the packaged CLI over HTTP without external network access
+        run: |
+          docker run --rm --network none \
+            --mount "type=bind,src=$PWD/dist,dst=/dist,readonly" \
+            --mount "type=bind,src=$PWD/scripts/smoke-cli-release.py,dst=/smoke.py,readonly" \
+            python:3.14-slim sh -ec 'python /smoke.py /dist/*-linux-amd64.tar.gz'
+
   docker:
     name: Build Docker image
     runs-on: ubuntu-latest

@@ -17,6 +17,9 @@ builds:
       - arm64
     flags:
       - -trimpath
+    hooks:
+      post:
+        - sh scripts/fetch-douyin-cli.sh {{ .Os }} {{ .Arch }} build/douyin-cli/{{ .Os }}-{{ .Arch }}
     ldflags:
       - -s -w -X main.buildTag={{ .Tag }} -X main.buildCommit={{ envOrDefault "BUILD_COMMIT" .ShortCommit }} -X main.buildDate={{ envOrDefault "BUILD_DATE" .Date }} -X main.buildSource={{ envOrDefault "BUILD_SOURCE" "local" }} -X main.defaultSignProvider=local
 
@@ -33,13 +36,16 @@ archives:
     name_template: >-
       {{ .ProjectName }}-{{ .Tag }}-{{ envOrDefault "BUILD_COMMIT" .ShortCommit }}-{{ .Os }}-{{ .Arch }}
     files:
+      - src: 'build/douyin-cli/{{ .Os }}-{{ .Arch }}/douyin-open-cli{{ if eq .Os "windows" }}.exe{{ end }}'
+        strip_parent: true
+        info:
+          mode: 0755
       - README.md
-      - docs/**/*.md
+      - docs/*.md
       - sign/README.md
       - LICENSE
       - config.example.yaml
       - compose.yaml
-      - docs/http-api.md
       - docs/openapi.yaml
 
 checksum:

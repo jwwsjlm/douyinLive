@@ -1,10 +1,10 @@
 # douyinLive
 
-一个基于 WebSocket 的抖音直播弹幕抓取工具，可作为独立服务运行，也可以作为 Go 库集成。
+douyinLive 通过 WebSocket 转发抖音直播消息，也提供调用官方抖音开放 CLI 的 HTTP 接口。直播采集功能可作为 Go 库集成。
 
 > **项目边界说明，请先阅读**
 >
-> 本项目仅用于研究和记录抖音直播 WebSocket 链接的逆向获取、连接方式及基础数据接收流程。
+> 直播采集功能用于研究和记录抖音直播 WebSocket 链接的逆向获取、连接方式及基础数据接收流程。
 >
 > 本项目不承诺、也不负责保证任何具体业务消息一定能够收到或完整解析。礼物消息缺失、字段无法解析、消息结构变化或个别直播间数据不完整等问题，不作为本项目后续适配目标。
 
@@ -22,6 +22,7 @@
 - 支持断线重连、未开播轮询和基础保活
 - 可作为独立服务或 Go 库使用
 - 提供只读 HTTP 查询、批量状态、URL 解析和 Prometheus 指标
+- 通过 HTTP 调用随包的抖音开放 CLI，查询已授权账号的作品、收藏和作品文本
 
 本项目不负责下载或录制 FLV、M3U8 和直播回放。
 
@@ -76,7 +77,7 @@ docker run --rm -p 1088:1088 ghcr.io/jwwsjlm/douyinlive:latest
 
 长期运行、配置挂载和 Docker Compose 请阅读 [Docker 部署文档](docs/docker.md)。
 
-> **公网部署提醒**：是否把服务暴露到公网由使用者自行决定，项目不会强制开启 API Key。默认未配置 Key 时，HTTP API 和 WebSocket 均可匿名访问；若端口可从公网访问，建议配置 `api.key` / `APP_API_KEY`，并配合防火墙、反向代理和限速策略。
+> **访问权限**　默认允许匿名调用。能访问端口的人可以扫码登记、查询和退出共享账号，也可以触发官方 CLI 升级。配置 `api.key` 或 `APP_API_KEY` 后，HTTP 和 WebSocket 共用 DouyinLive 的 Bearer Key。
 
 ## HTTP API 与后端服务
 
@@ -88,7 +89,47 @@ docker run --rm -p 1088:1088 ghcr.io/jwwsjlm/douyinlive:latest
 - 支持自定义 WebSocket 路由，以及 HTTP/WebSocket 共用的可选 API Key
 - 查询时可按配置使用房间 Cookie、全局 Cookie，或关闭预存 Cookie
 
-HTTP API 默认只读，不提供发弹幕、点赞、礼物或远程修改配置的接口。完整说明见 [HTTP API 文档](docs/http-api.md)，接口定义见 [OpenAPI 文件](docs/openapi.yaml)。
+直播间 HTTP 接口提供只读查询。CLI 网关还支持账号登录和退出。[HTTP API 文档](docs/http-api.md) · [OpenAPI 文件](docs/openapi.yaml)
+
+## 抖音开放 CLI
+
+Windows、macOS 和 Linux 的 amd64、arm64 发行压缩包，以及两个 Linux 架构的 Docker 镜像，均附带对应的 `douyin-open-cli`。Windows 文件名为 `douyin-open-cli.exe`。解压后将它与服务程序放在同一目录。
+
+通过 `POST /api/v1/cli/run` 调用随包 CLI 1.0.12 的全部公开命令。`GET /api/v1/capabilities` 的 `data.cli.commands` 列出当前网关识别的命令名。默认可直接请求。服务端设置 Key 后，请携带 `Authorization: Bearer <key>`。
+
+**新命令自动发现。** 网关启动或 CLI 升级成功后，会在后台扫描本机 CLI 的官方帮助。查询 `GET /api/v1/capabilities`，在 `data.cli.discovery.new_commands` 查看当前 CLI 已提供、仍待网关适配的命令。把名字作为 `help` 的 `topic` 即可通过 HTTP 查看用法。`data.cli.commands` 继续列出可直接执行的命令。[发现状态与调用示例](docs/http-api.md#cli-新命令发现)
+
+| `command` | 用途 |
+| --- | --- |
+| `help` / `version` | 获取帮助或当前 CLI 版本。查看某条命令的参数可传 `{"command":"help","topic":"video list"}` |
+| `auth login` / `auth login --force` | 发起扫码或强制重新授权，返回二维码 |
+| `auth login --complete` | 传 `login_id` 确认扫码，成功后取得 `account_id` |
+| `auth status` / `auth logout` | 查询或退出指定 `account_id` |
+| `video list` / `user favorites` | 查询自己的作品 / 收藏 |
+| `video text` / `video parse` | 按 `data.item_id` 查询作品文本 |
+| `self update --check` / `self update` | 检查版本，或校验并安装官方新版 |
+
+**通过 HTTP 扫码登录。** 向 `POST /api/v1/cli/logins` 发送 `{}`。收到 `202` 后展示 `data.qr_data_url`，也可以从 `data.qr_url` 取 PNG。用户在抖音确认后，按 `data.retry_after_seconds` 调用 `POST /api/v1/cli/logins/{login_id}/complete`。收到 `200` 后保存 `data.account_id`，它是官方 CLI 返回的 `open_id`。每个账号各扫一次。
+
+实际查询显式选择账号，例如 `{"account_id":"<open_id>","command":"video list"}`。`GET /api/v1/cli/accounts` 分页列出已登记账号。网关使用独立的账号目录。CLI 1.0.12 在 Linux 上扫码和续期需要 amd64。[完整扫码与退出示例](docs/http-api.md#扫码与账号管理) · [官方安装与登录指南](https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli/douyin-open-cli-installation-guide.md)
+
+迁移账号库时，请一起备份索引 `accounts.json` 和凭据目录 `slots/`。Docker 可通过 `api.cli_accounts_dir` 指向自定义持久卷，显式设置的 `APP_CLI_ACCOUNTS_DIR` 优先。账号卷支持 `noexec`。[存储配置](docs/configuration.md#apicli_accounts_dir)
+
+下面的 PowerShell 示例可以在扫码前预览作品文本查询。若服务端配置了 Key，加上 `-Headers @{ Authorization = "Bearer $env:APP_API_KEY" }`。[HTTP 参数与 curl 示例](docs/http-api.md#抖音开放-cli-查询)
+
+```powershell
+Invoke-RestMethod -Method Post -Uri 'http://127.0.0.1:1088/api/v1/cli/run' `
+  -ContentType 'application/json' `
+  -Body '{"command":"video text","data":{"item_id":"123"},"dry_run":true}'
+```
+
+### CLI 自动更新
+
+DouyinLive 默认在启动时、随后每 24 小时在后台检查官方版本。发现新版时，服务按系统和架构下载官方发行包，核对 SHA-256，再运行候选程序确认版本。校验通过后替换同目录的 CLI，后续请求直接使用新版。下载和校验期间，现有 CLI 仍可处理查询。
+
+扫码从发码到确认使用同一版 CLI。查询默认允许 8 个并发任务，同一账号串行执行，同时到达的相同查询共享结果。可通过 `APP_CLI_CONCURRENCY` 调整并发数。
+
+服务运行用户需要能写入程序目录。自动更新失败时旧版继续可用，服务记录原因并在一小时后重试。`APP_CLI_AUTO_UPDATE=false` 或 `api.cli_auto_update: false` 关闭后台任务，显式调用 `self update` 仍可升级。Docker 重建容器后从镜像内置版本启动。
 
 ## 作为 Go 库使用
 
@@ -173,7 +214,7 @@ protocol:
 
 普通提交、Pull Request 和推送标签均不自动运行 Actions。只有维护者明确需要发布正式版或测试版时，才在 Actions 的 `release` 工作流中选择 **Run workflow** 并填写已创建的版本标签；发布流程会完成一次验证、打包和可选 Docker 镜像发布。
 
-Dependabot 自动更新已关闭，依赖由维护者手动更新。源码、Actions 和 Docker 构建统一使用 Go 1.27.4。
+Dependabot 自动更新已关闭，Go 模块和构建依赖由维护者手动更新。源码、Actions 和 Docker 构建统一使用 Go 1.27.4。
 
 ## 项目结构
 

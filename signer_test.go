@@ -225,10 +225,7 @@ func TestDisposeClosesLocalWebsocketSigner(t *testing.T) {
 }
 
 func TestSelectUserAgentAvoidsPreviousValue(t *testing.T) {
-	candidates := webImpersonatedUserAgents
-	if len(candidates) < 2 {
-		t.Skip("requires at least two UA candidates")
-	}
+	candidates := []string{"ua-a", "ua-b"}
 	excluded := candidates[0]
 	for range 100 {
 		if got := selectUserAgent(candidates, excluded); got == excluded {

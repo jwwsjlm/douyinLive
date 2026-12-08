@@ -55,11 +55,17 @@ func TestHTTPUserAgentsUsePCClientProfile(t *testing.T) {
 	// 136 is a known residual item and is logged rather than asserted.
 	t.Logf("UA Chrome 主版本=%s，传输层画像主版本=%s（已知残余差异）",
 		chromeMajorVersionFromUserAgent(userAgent), httpImpersonationChromeMajor)
+}
 
-	// Web 画像必须保留改造前的多 UA 轮换能力。
-	// The Web profile must keep its pre-existing multi-UA rotation.
-	if len(ProtocolModeWeb.userAgents()) < 2 {
-		t.Fatal("Web 画像应保留至少 2 个 UA 候选")
+func TestWebRoomStatusUserAgents(t *testing.T) {
+	candidates := ProtocolModeWeb.userAgents()
+	if len(candidates) == 0 {
+		t.Fatal("Web profile has no User-Agent for room status requests")
+	}
+	for _, ua := range candidates {
+		if ua == "" || strings.Contains(ua, "WOW64") {
+			t.Errorf("unsupported Web room status User-Agent: %q", ua)
+		}
 	}
 }
 

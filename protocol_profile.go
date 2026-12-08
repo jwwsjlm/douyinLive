@@ -189,7 +189,6 @@ func webClientHintHeaders() map[string]string {
 // req's Chrome 133 TLS/HTTP2/HTTP3 profile.
 var webImpersonatedUserAgents = []string{
 	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + httpImpersonationChromeMajor + ".0.0.0 Safari/537.36",
-	"Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/" + httpImpersonationChromeMajor + ".0.0.0 Safari/537.36",
 }
 
 // pcClientDeviceIdentity 保存会话内稳定、跨会话轮换的 PC 客户端设备标识。
